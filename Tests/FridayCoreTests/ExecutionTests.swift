@@ -1,0 +1,122 @@
+import Foundation
+import Testing
+
+@testable import FridayCore
+
+/// Everything here fails or returns before Accessibility is touched, so it needs no
+/// permissions and cannot reach a real window.
+private func request(_ op: String, steps: [Step]? = nil) -> ExecutionRequest {
+  var request = ExecutionRequest(op: op)
+  request.pid = 2_147_483_646
+  request.window = "no such window"
+  request.steps = steps
+  return request
+}
+
+private let press = Step(op: "press", role: "button", label: "Go")
+private let unrestrictedDryRun = ["--dry-run"]
+
+private func temporaryDirectory() throws -> URL {
+  let url = FileManager.default.temporaryDirectory
+    .appendingPathComponent("friday-tests-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+  return url
+}
+
+private func failure(_ body: () throws -> Data) -> String {
+  do {
+    _ = try body()
+    return ""
+  } catch {
+    return "\(error)"
+  }
+}
+
+@Test func policyDefaultsAndWriteOptIn() throws {
+  let server = try ExecutionPolicy(arguments: [])
+  #expect(server.readOnly && !server.allowsScreenshots && server.maxActions == 20)
+  let cli = try ExecutionPolicy(arguments: [], defaultReadOnly: false)
+  #expect(cli.writeAccess == .unrestricted && cli.actionsUnlimited)
+  #expect(throws: CLIError.self) { try ExecutionPolicy(arguments: ["--write"]) }
+  let writer = try ExecutionPolicy(arguments: ["--write", "--allow-bundle", "a.b"])
+  #expect(writer.allowsWrites(forBundle: "a.b"))
+  #expect(!writer.allowsWrites(forBundle: "c.d") && !writer.allowsWrites(forBundle: nil))
+}
+
+@Test func readOnlyDeniesActionsAndScreenshots() throws {
+  let policy = try ExecutionPolicy(arguments: [])
+  #expect(
+    failure { try execute(request("batch", steps: [press]), policy: policy) }
+      .contains("read-only"))
+  var shot = request("screenshot")
+  shot.path = "/tmp/never.png"
+  #expect(failure { try execute(shot, policy: policy) }.contains("--allow-screenshot"))
+}
+
+@Test func budgetAndValidationRejectTheWholeBatch() throws {
+  let limited = try ExecutionPolicy(
+    arguments: ["--max-actions", "1"] + unrestrictedDryRun, defaultReadOnly: false)
+  #expect(
+    failure { try execute(request("batch", steps: [press, press]), policy: limited) }
+      .contains("action budget exceeded"))
+  let open = try ExecutionPolicy(arguments: unrestrictedDryRun, defaultReadOnly: false)
+  let broken = Step(op: "set", role: "textfield", label: "Email")
+  #expect(
+    failure { try execute(request("batch", steps: [press, broken]), policy: open) }
+      .contains("set requires value"))
+}
+
+@Test func dryRunPlansWithoutResolvingAWindow() throws {
+  let policy = try ExecutionPolicy(arguments: unrestrictedDryRun, defaultReadOnly: false)
+  let data = try execute(request("batch", steps: [press]), policy: policy)
+  let json = String(decoding: data, as: UTF8.self)
+  #expect(json.contains(#""dryRun":true"#) && json.contains(#""completed":0"#))
+}
+
+@Test func auditIsOwnerOnlyAndHoldsNoRequestContent() throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let path = directory.appendingPathComponent("audit.jsonl").path
+  let policy = try ExecutionPolicy(
+    arguments: ["--audit", path] + unrestrictedDryRun, defaultReadOnly: false)
+  var secret = request(
+    "batch", steps: [Step(op: "set", role: "secretrole", label: "secretlabel", value: "hunter2")])
+  secret.window = "secretwindow"
+  secret.path = "/secretpath"
+  _ = try execute(secret, policy: policy)
+  secret.steps = [Step(op: "secretop")]
+  _ = failure { try execute(secret, policy: policy) }
+  secret.op = "secretcommand"
+  _ = failure { try execute(secret, policy: policy) }
+  let log = try AuditLog(path: path)
+  try log.append(AuditEvent(event: .error, error: CLIError("target not found (hunter2)")))
+
+  let text = try String(contentsOfFile: path, encoding: .utf8)
+  #expect(!text.contains("secret") && !text.contains("hunter2"))
+  #expect(text.contains(#""error":"invalid-request""#))
+  #expect(text.contains(#""error":"target-not-found""#))
+  let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+  #expect(mode == 0o600)
+}
+
+@Test func onlyARealUnmovedScrollOrAStepErrorIsAFailure() {
+  func failed(_ json: String) -> Bool { isFailedOutcome(Data(json.utf8)) }
+  #expect(failed(#"{"changed":false,"direction":"up"}"#))
+  #expect(failed(#"{"completed":0,"error":"nope"}"#))
+  #expect(!failed(#"{"changed":false,"dryRun":true}"#))
+  #expect(!failed(#"{"changed":true}"#))
+  #expect(!failed(#"{"completed":1,"steps":[{"changed":false}]}"#))
+}
+
+@Test func unwritableAuditFailsClosed() throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let link = directory.appendingPathComponent("audit.jsonl")
+  try FileManager.default.createSymbolicLink(
+    at: link, withDestinationURL: directory.appendingPathComponent("elsewhere"))
+  let policy = try ExecutionPolicy(
+    arguments: ["--audit", link.path] + unrestrictedDryRun, defaultReadOnly: false)
+  #expect(
+    failure { try execute(request("batch", steps: [press]), policy: policy) }
+      .contains("cannot open audit log"))
+}

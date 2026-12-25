@@ -1,0 +1,298 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+package struct WindowInfo: Encodable, Sendable {
+  package let title: String
+  package let number: Int?
+}
+
+package struct ResolvedWindow {
+  package let pid: pid_t
+  package let title: String
+  package let number: Int?
+  package let frame: CGRect?
+  package let element: AXUIElement
+}
+
+package func requireAccessibility() throws {
+  guard AXIsProcessTrusted() else {
+    throw CLIError("Accessibility permission is not granted for this process", code: 3)
+  }
+}
+
+package func applicationElement(_ pid: pid_t) -> AXUIElement {
+  AXUIElementCreateApplication(pid)
+}
+
+func windowTitle(_ window: AXUIElement) -> String {
+  stringAttribute(window, axTitleAttribute) ?? ""
+}
+
+/// AXWindowNumber is not exposed everywhere; fall back to the CoreGraphics window list,
+/// which still reports bounds and window ids without Screen Recording permission.
+func windowNumber(_ window: AXUIElement, pid: pid_t) -> Int? {
+  if let number = numberAttribute(window, axWindowNumberAttribute) { return Int(number) }
+  let title = windowTitle(window)
+  let frame = windowFrame(window)
+  // On-screen windows first: a closed window can linger off screen with the same frame.
+  for options: CGWindowListOption in [.optionOnScreenOnly, .optionAll] {
+    guard
+      let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+    else { continue }
+    let owned = list.filter {
+      ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+        && ($0[kCGWindowLayer as String] as? Int) == 0
+    }
+    let sameTitle = owned.filter { ($0[kCGWindowName as String] as? String) == title }
+    let sameFrame = owned.filter { entry in
+      guard let frame, let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+      else { return false }
+      return abs(rect.origin.x - frame.origin.x) < 1 && abs(rect.origin.y - frame.origin.y) < 1
+        && abs(rect.width - frame.width) < 1 && abs(rect.height - frame.height) < 1
+    }
+    for matches in [sameFrame, title.isEmpty ? [] : sameTitle] where matches.count == 1 {
+      return matches[0][kCGWindowNumber as String] as? Int
+    }
+  }
+  return nil
+}
+
+func windowFrame(_ window: AXUIElement) -> CGRect? {
+  guard let position = axValue(attribute(window, kAXPositionAttribute as CFString)),
+    let size = axValue(attribute(window, kAXSizeAttribute as CFString))
+  else { return nil }
+  var point = CGPoint.zero
+  var extent = CGSize.zero
+  guard AXValueGetValue(position, .cgPoint, &point), AXValueGetValue(size, .cgSize, &extent)
+  else { return nil }
+  return CGRect(origin: point, size: extent)
+}
+
+/// Resolves exactly one window owned by `pid` whose title matches exactly.
+/// Apps can briefly report no windows while launching, so the lookup is retried.
+package func resolveWindow(pid: pid_t, title wanted: String) throws -> ResolvedWindow {
+  guard pid > 0 else { throw CLIError("--pid must be a positive process id", code: 2) }
+  let wantedTitle = wanted.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !wantedTitle.isEmpty else {
+    throw CLIError("--window must be an exact window title", code: 2)
+  }
+  let app = applicationElement(pid)
+  var lastTitles: [String] = []
+  for attempt in 0...10 {
+    let windows =
+      (attribute(app, kAXWindowsAttribute as CFString) as? [AXUIElement]) ?? []
+    let titles = windows.map { windowTitle($0) }
+    lastTitles = titles
+    let matches = windows.enumerated().filter { titles[$0.offset] == wantedTitle }
+    if matches.count > 1 {
+      throw CLIError("ambiguous window: \(matches.count) windows titled \"\(wantedTitle)\"")
+    }
+    if matches.count == 1, let window = matches.first?.element {
+      return ResolvedWindow(
+        pid: pid, title: wantedTitle, number: windowNumber(window, pid: pid),
+        frame: windowFrame(window), element: window)
+    }
+    if attempt < 10 { Thread.sleep(forTimeInterval: 0.1) }
+  }
+  let listed = lastTitles.filter { !$0.isEmpty }
+  throw CLIError(
+    "window not found: \"\(wantedTitle)\" for pid \(pid)"
+      + (listed.isEmpty ? "" : " (available: \(listed.joined(separator: " | ")))"))
+}
+
+/// Confirms the exact title still resolves to the same live window element. A closed,
+/// renamed, duplicated or replaced window fails.
+package func verifyWindow(_ resolved: ResolvedWindow) throws {
+  let current = try resolveWindow(pid: resolved.pid, title: resolved.title)
+  guard CFEqual(current.element, resolved.element) else {
+    throw CLIError("window changed during batch: \"\(resolved.title)\" was replaced")
+  }
+}
+
+package struct AppInfo: Encodable, Sendable {
+  package let pid: Int32
+  package let name: String
+  package let bundleId: String?
+  package let windows: [String]
+}
+
+package func runningApps() -> [AppInfo] {
+  // NSWorkspace only refreshes its app list when the run loop turns; the MCP server
+  // otherwise blocks on stdin and would keep reporting its launch-time snapshot.
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+  let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+  return apps.compactMap { app in
+    let windows =
+      (attribute(applicationElement(app.processIdentifier), kAXWindowsAttribute as CFString)
+        as? [AXUIElement]) ?? []
+    let titles = windows.map { windowTitle($0) }
+    guard !titles.isEmpty else { return nil }
+    return AppInfo(
+      pid: app.processIdentifier, name: app.localizedName ?? "?",
+      bundleId: app.bundleIdentifier, windows: titles)
+  }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+}
+
+package struct ScrollOutcome: Encodable, Sendable {
+  package let direction: String
+  package let pages: Double
+  package let area: String
+  package let before: Double?
+  package let after: Double?
+  package let changed: Bool
+  package var dryRun: Bool? = nil
+}
+
+private func scrollAreaCandidates(in window: AXUIElement) throws -> [AXUIElement] {
+  let collected = collectNodes(window)
+  guard !collected.truncated else {
+    throw CLIError(
+      "accessibility tree truncated while searching for a scroll area in window; refusing to act on incomplete results"
+    )
+  }
+  return collected.nodes.filter { normalizedRole(role(of: $0)) == "AXScrollArea" }
+}
+
+private func scrollAreaLabel(_ area: AXUIElement) -> String {
+  if let text = label(of: area) { return text }
+  for child in (attribute(area, axChildrenAttribute) as? [AXUIElement]) ?? [] {
+    if normalizedRole(role(of: child)) == "AXScrollArea", let text = label(of: child) {
+      return text
+    }
+  }
+  return "(unnamed)"
+}
+
+/// Scrolls one window's scroll area and reports the observed position.
+/// Prefers the vertical scrollbar value because it is readable and verifiable.
+package func scrollWindow(
+  _ resolved: ResolvedWindow, direction: String, pages: Double, label wantedLabel: String?
+) throws -> ScrollOutcome {
+  guard direction == "up" || direction == "down" else {
+    throw CLIError("--direction must be up or down", code: 2)
+  }
+  guard pages > 0, pages <= 20 else { throw CLIError("--pages must be between 0 and 20", code: 2) }
+  var areas: [AXUIElement] = []
+  for attempt in 0...10 {
+    areas = try scrollAreaCandidates(in: resolved.element)
+    if !areas.isEmpty { break }
+    if attempt < 10 { Thread.sleep(forTimeInterval: 0.1) }
+  }
+  // Lookup may have retried while the window closed or was replaced; revalidate before acting.
+  try verifyWindow(resolved)
+  if let wantedLabel {
+    areas = areas.filter { scrollAreaLabel($0) == wantedLabel }
+    guard !areas.isEmpty else {
+      throw CLIError("no scroll area labelled \"\(wantedLabel)\" in window \"\(resolved.title)\"")
+    }
+  }
+  guard !areas.isEmpty else {
+    throw CLIError("no scroll area in window \"\(resolved.title)\"")
+  }
+  guard areas.count == 1, let area = areas.first else {
+    let names = areas.map { scrollAreaLabel($0) }
+    throw CLIError(
+      "ambiguous scroll area: \(areas.count) found (\(names.prefix(8).joined(separator: " | "))); pass --label"
+    )
+  }
+  let areaName = scrollAreaLabel(area)
+  let bar = axElement(attribute(area, kAXVerticalScrollBarAttribute as CFString))
+  let before = bar.flatMap { numberAttribute($0, axValueAttribute) }
+  let delta = pages * 0.2 * (direction == "down" ? 1 : -1)
+
+  if let bar, let before {
+    let target = min(max(before + delta, 0), 1)
+    // Already at the limit. The page actions below wrap around there, so do not fall back.
+    if abs(target - before) <= 0.0001 {
+      return ScrollOutcome(
+        direction: direction, pages: pages, area: areaName, before: before, after: before,
+        changed: false)
+    }
+    if AXUIElementSetAttributeValue(bar, axValueAttribute, NSNumber(value: target)) == .success {
+      // Wait long enough that a slow update is not scrolled a second time below.
+      var after = numberAttribute(bar, axValueAttribute)
+      for _ in 0..<6 where abs((after ?? before) - before) <= 0.0001 {
+        Thread.sleep(forTimeInterval: 0.05)
+        after = numberAttribute(bar, axValueAttribute)
+      }
+      if let after, abs(after - before) > 0.0001 {
+        return ScrollOutcome(
+          direction: direction, pages: pages, area: areaName, before: before, after: after,
+          changed: true)
+      }
+    }
+  }
+
+  // Web content and some custom scroll views only expose the page actions.
+  let action = direction == "down" ? "AXScrollDownByPage" : "AXScrollUpByPage"
+  var actionNames: CFArray?
+  let actionError = AXUIElementCopyActionNames(area, &actionNames)
+  let actions = actionError == .success ? (actionNames as? [String]) ?? [] : []
+  var performed = 0
+  if actions.contains(action) {
+    for _ in 0..<Int(pages.rounded(.up))
+    where AXUIElementPerformAction(area, action as CFString)
+      == .success
+    {
+      performed += 1
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+  }
+  let after = bar.flatMap { numberAttribute($0, axValueAttribute) }
+  let changed: Bool = {
+    if let before, let after { return abs(after - before) > 0.0001 }
+    return performed > 0
+  }()
+  return ScrollOutcome(
+    direction: direction, pages: pages, area: areaName, before: before, after: after,
+    changed: changed)
+}
+
+package struct ScreenshotOutcome: Encodable, Sendable {
+  package let path: String
+  package let window: String
+  package let windowNumber: Int
+  package let width: Int
+  package let height: Int
+  package let bytes: Int
+  package var dryRun: Bool? = nil
+}
+
+/// Captures only the resolved window. There is deliberately no full-screen mode.
+package func captureWindow(_ resolved: ResolvedWindow, to path: String) throws -> ScreenshotOutcome
+{
+  guard CGPreflightScreenCaptureAccess() else {
+    throw CLIError("Screen Recording permission is not granted for this process", code: 3)
+  }
+  guard let number = resolved.number else {
+    throw CLIError("window \"\(resolved.title)\" has no window number")
+  }
+  guard
+    let image = CGWindowListCreateImage(
+      .null, .optionIncludingWindow, CGWindowID(number), [.boundsIgnoreFraming])
+  else {
+    throw CLIError("could not capture window \(number)")
+  }
+  let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+  let directory = url.deletingLastPathComponent()
+  guard FileManager.default.fileExists(atPath: directory.path) else {
+    throw CLIError("output directory does not exist: \(directory.path)", code: 2)
+  }
+  guard url.pathExtension.lowercased() == "png" else {
+    throw CLIError("--out must end in .png", code: 2)
+  }
+  guard
+    let destination = CGImageDestinationCreateWithURL(
+      url as CFURL, UTType.png.identifier as CFString, 1, nil)
+  else { throw CLIError("cannot write \(url.path)") }
+  CGImageDestinationAddImage(destination, image, nil)
+  guard CGImageDestinationFinalize(destination) else { throw CLIError("cannot write \(url.path)") }
+  let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+  return ScreenshotOutcome(
+    path: url.path, window: resolved.title, windowNumber: number, width: image.width,
+    height: image.height, bytes: bytes)
+}
