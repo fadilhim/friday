@@ -5,6 +5,7 @@
   "description": "Lets the local F.R.I.D.A.Y MCP server use tabs it opens, on sites you allow.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArXz0sannpdvrIF8qE6+idt7s0wsYHuqCZsodJR9EjY9zuNzAVvv6tlSffwfSMPJkmaIYbWtKpJEruXhs+qYsqh2dpi0yU+dIjrXlWVkAm3S/qSeI1PkCThvNe9z0apCKAtPd9P4rBoeZaGqP6CVPjgMMT4OBFG4Aqqaxm+uXl51N10swE2FBCdidIUSET1+DBlJRNaGzE2pX1COyX921NTC6z3Fa2Bd3H6RMJ7/r+P2llo0kaKJ5FxFowDA8lR+oZltZA0Sg6C+dKMA9hlRXs+81pXtuMqBeP/kdyAYBbFEACxR4Ukb1libby3ZSIeoG4eAvm2MGefIVfgspQiJWIQIDAQAB",
   "minimum_chrome_version": "125",
-  "permissions": ["nativeMessaging", "debugger", "tabs", "webNavigation", "storage", "alarms"],
+  "permissions": ["nativeMessaging", "debugger", "tabs", "tabGroups", "webNavigation", "scripting", "storage", "alarms"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" }
 }

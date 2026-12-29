@@ -360,3 +360,72 @@ export function snapshotPage(token, maxChars) {
     },
   };
 }
+
+/**
+ * Runs in an isolated world of a Friday tab. Removes other extensions' frames, also in open and
+ * closed shadow roots, now and as they are added: Chrome refuses to debug a page that has one.
+ * Returns nothing. Serialized with toString(), like snapshotPage.
+ *
+ * @param {boolean} stop Stop watching, because Friday no longer uses the tab.
+ */
+export function guardFrames(stop) {
+  const world = /** @type {{fridayFrames?: {watch: () => void, stop: () => void}}} */ (
+    /** @type {unknown} */ (globalThis)
+  );
+  if (!world.fridayFrames && !stop) {
+    const ours = chrome.runtime.getURL("");
+    // Bounds a fight with an extension that puts its frame back every time.
+    let removals = 0;
+
+    const check = (/** @type {Element} */ el) => {
+      if (/^(iframe|frame|embed|object)$/.test(el.localName)) {
+        // The resolved URL.
+        const url = String(Reflect.get(el, el.localName === "object" ? "data" : "src"));
+        if (url.startsWith("chrome-extension://") && !url.startsWith(ours)) {
+          if (++removals <= 50) el.remove();
+          return;
+        }
+      }
+      const shadow = el instanceof HTMLElement && chrome.dom.openOrClosedShadowRoot(el);
+      if (shadow) watch(shadow);
+    };
+
+    const scan = (/** @type {Node} */ node) => {
+      if (node instanceof Element) check(node);
+      if (
+        node instanceof Element ||
+        node instanceof Document ||
+        node instanceof DocumentFragment
+      ) {
+        node.querySelectorAll("*").forEach(check);
+      }
+    };
+
+    const observer = new MutationObserver((records) => {
+      for (const { type, target, addedNodes } of records) {
+        if (type === "attributes") check(/** @type {Element} */ (target));
+        else addedNodes.forEach(scan);
+      }
+    });
+
+    const watch = (/** @type {Node} */ root) => {
+      observer.observe(root, { subtree: true, childList: true, attributeFilter: ["src", "data"] });
+      scan(root);
+    };
+
+    // A document kept in the back/forward cache must not come back guarding, as Friday may have lost
+    // the tab by then. The guard is injected again if the tab is still Friday's.
+    addEventListener("pagehide", () => world.fridayFrames?.stop(), { capture: true, once: true });
+
+    world.fridayFrames = {
+      // A full scan again: shadow roots attached after their host was seen are found here.
+      watch: () => watch(document),
+      stop: () => {
+        observer.disconnect();
+        delete world.fridayFrames;
+      },
+    };
+  }
+  if (stop) world.fridayFrames?.stop();
+  else world.fridayFrames?.watch();
+}

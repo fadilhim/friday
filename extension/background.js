@@ -1,24 +1,53 @@
 // @ts-check
-import { snapshotPage } from "./page.js";
+import { guardFrames, snapshotPage } from "./page.js";
 
 /**
  * Executes the F.R.I.D.A.Y driver's requests over chrome.debugger. Friday only touches (and only
  * attaches to) tabs it created and tabs those tabs open, and only reads or acts while the tab's
  * main frame is on one of the origins that came with the request.
  *
+ * Chrome detaches the debugger when another extension puts one of its own frames into the page.
+ * Friday removes such frames from its tabs, attaches again, and repeats only steps that change
+ * nothing.
+ *
  * @typedef {{tabId?: number, url?: string, ref?: string, text?: string, submit?: boolean,
  *   direction?: "up" | "down", pages?: number}} Params
- * @typedef {{id: number, method: string, params: Params, sites: string[], deadline: number}} Request
+ * @typedef {{id: number, method: string, params: Params, sites: string[], deadline: number,
+ *   acted?: boolean}} Request
  * @typedef {{frameId: string, loaderId: string, url: string}} Frame
  */
 
 const HOST = "com.padollabs.friday";
 const OWNED = "owned";
+const GROUPS = "groups";
 const SNAPSHOT_CHARS = 40_000;
 const STALE = "stale ref: read the page again";
 
 /** An error whose message is safe to return: it never carries page content or URLs. */
 class Refusal extends Error {}
+
+/** The debugger session ended under a command. */
+class Detached extends Refusal {
+  constructor(message = "the debugger was detached from the tab: read the page again") {
+    super(message);
+  }
+}
+
+/** Another extension's frame is still in the page. */
+class Blocked extends Detached {
+  constructor() {
+    super(
+      "another extension is blocking Friday on this page: turn that extension off for this site",
+    );
+  }
+}
+
+/** Friday gave the tab up while a request was using it. */
+class Released extends Refusal {
+  constructor() {
+    super("Friday no longer owns this tab: debugging was cancelled or the tab closed");
+  }
+}
 
 const sleep = (/** @type {number} */ ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -35,8 +64,13 @@ const attachments = new Map();
 const snapshots = new Map();
 /** @type {Map<number, {type: string, message: string, url: string}[]>} */
 const dialogs = new Map();
-/** Loader ids that reached their load event, per tab. @type {Map<number, Set<string>>} */
-const loads = new Map();
+/**
+ * The latest main-frame document of each Friday tab. It comes from webNavigation, which keeps
+ * reporting while the debugger is detached.
+ *
+ * @type {Map<number, {documentId?: string, loaded: boolean}>}
+ */
+const documents = new Map();
 
 async function setOwned(/** @type {number} */ tabId, /** @type {boolean} */ value) {
   const tabs = await owned;
@@ -45,27 +79,70 @@ async function setOwned(/** @type {number} */ tabId, /** @type {boolean} */ valu
   await chrome.storage.session.set({ [OWNED]: [...tabs] });
 }
 
+/** Drops what was tied to the debugger session. */
 function forget(/** @type {number} */ tabId) {
   attachments.delete(tabId);
   snapshots.delete(tabId);
-  loads.delete(tabId);
-  children.delete(tabId);
 }
 
 async function release(/** @type {number} */ tabId) {
   forget(tabId);
   dialogs.delete(tabId);
+  documents.delete(tabId);
+  children.delete(tabId);
   await setOwned(tabId, false);
+}
+
+/** Grouping runs one tab at a time, so a window never gets two Friday groups. */
+let grouping = Promise.resolve();
+
+/**
+ * Shows the user which tabs are Friday's: one group per window, reusing only groups Friday made.
+ * It is cosmetic, so failures are ignored (a window may not support groups), and it never decides
+ * ownership.
+ */
+function addToGroup(/** @type {number} */ tabId) {
+  grouping = grouping
+    .then(async () => {
+      const { windowId } = await chrome.tabs.get(tabId);
+      const stored = await chrome.storage.session.get(GROUPS);
+      const groups = /** @type {Record<number, number>} */ (stored[GROUPS] ?? {});
+      const made =
+        windowId in groups
+          ? await chrome.tabGroups.get(groups[windowId]).catch(() => undefined)
+          : undefined;
+      // Right before grouping: stop if the tab was released, or the user has moved or grouped it.
+      const mine = await owned;
+      const tab = await chrome.tabs.get(tabId);
+      if (!mine.has(tabId) || tab.groupId !== -1 || tab.windowId !== windowId) return;
+      // The user can move a group to another window: joining it there would move the tab too.
+      if (made?.windowId === windowId) {
+        await chrome.tabs.group({ tabIds: tabId, groupId: made.id });
+        return;
+      }
+      const groupId = await chrome.tabs.group({ tabIds: tabId, createProperties: { windowId } });
+      await chrome.tabGroups.update(groupId, { title: "Friday", color: "purple" });
+      await chrome.storage.session.set({ [GROUPS]: { ...groups, [windowId]: groupId } });
+    })
+    .catch(() => {});
 }
 
 /** Starts using a tab: Friday's own, or one that a Friday tab opened. */
 async function adopt(/** @type {number} */ tabId) {
   await setOwned(tabId, true);
+  addToGroup(tabId);
   // A discarded tab would get a new id and lose its page.
   await chrome.tabs.update(tabId, { autoDiscardable: false });
 }
 
 // chrome.debugger
+
+function debuggerError(/** @type {unknown} */ error) {
+  const text = String(error);
+  if (/different extension/i.test(text)) return new Blocked();
+  if (/detached while handling|debugger is not attached/i.test(text)) return new Detached();
+  return error;
+}
 
 /**
  * @param {number} tabId
@@ -78,30 +155,87 @@ function cdp(tabId, method, params, timeoutMs = 10_000) {
     const timer = setTimeout(() => reject(new Refusal(`${method} timed out`)), timeoutMs);
     chrome.debugger
       .sendCommand({ tabId }, method, /** @type {Record<string, unknown>} */ (params))
-      .then(resolve, reject)
+      .then(resolve, (error) => reject(debuggerError(error)))
       .finally(() => clearTimeout(timer));
   });
 }
 
-/** Attaches once per tab, with focus emulation so a background tab renders and takes input. */
+/**
+ * Removes other extensions' frames and keeps removing them, or stops doing so. Only for tabs
+ * Friday owns, or owned until now.
+ */
+function removeFrames(/** @type {chrome.scripting.InjectionTarget} */ target, stop = false) {
+  const injected = chrome.scripting
+    .executeScript({ target, func: guardFrames, args: [stop], injectImmediately: true })
+    // Blank and error pages cannot be scripted, and have nothing to remove.
+    .catch(() => {});
+  // A page blocked on a dialog never runs it.
+  return Promise.race([injected, sleep(2000)]);
+}
+
+/** A debugger session with focus emulation, so a background tab renders and takes input. */
+async function startSession(/** @type {number} */ tabId) {
+  const mustOwn = async () => {
+    if ((await owned).has(tabId)) return;
+    // Released meanwhile, maybe by a cancel: do not keep a session that was just opened.
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    throw new Released();
+  };
+  for (let tries = 1; ; tries++) {
+    await mustOwn();
+    await removeFrames({ tabId, allFrames: true });
+    // Checked again right before attaching: a cancel may have released the tab meanwhile.
+    await mustOwn();
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3").catch((error) => {
+        // A restarted service worker may still hold the session.
+        if (!/already attached/i.test(String(error))) throw debuggerError(error);
+      });
+      await mustOwn();
+      await cdp(tabId, "Page.enable");
+      await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      await mustOwn();
+      return;
+    } catch (error) {
+      if (!(error instanceof Detached) || tries >= 5) throw error;
+      await sleep(100);
+    }
+  }
+}
+
+/** Attaches once per tab. */
 function attach(/** @type {number} */ tabId) {
   let pending = attachments.get(tabId);
   if (!pending) {
-    pending = (async () => {
-      try {
-        await chrome.debugger.attach({ tabId }, "1.3");
-      } catch (error) {
-        // A restarted service worker may still hold the session.
-        if (!/already attached/i.test(String(error))) throw error;
-      }
-      await cdp(tabId, "Page.enable");
-      await cdp(tabId, "Page.setLifecycleEventsEnabled", { enabled: true });
-      await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-    })();
-    attachments.set(tabId, pending);
-    pending.catch(() => attachments.delete(tabId));
+    const started = startSession(tabId);
+    attachments.set(tabId, (pending = started));
+    started.catch(() => {
+      if (attachments.get(tabId) === started) attachments.delete(tabId);
+    });
   }
   return pending;
+}
+
+/**
+ * Runs a step that changes nothing in the page, again if the session ended under it.
+ *
+ * @template T
+ * @param {number} tabId
+ * @param {Request} request
+ * @param {() => Promise<T>} step
+ * @returns {Promise<T>}
+ */
+async function reading(tabId, request, step) {
+  for (let tries = 1; ; tries++) {
+    try {
+      await attach(tabId);
+      return await step();
+    } catch (error) {
+      if (!(error instanceof Detached) || Date.now() > request.deadline) throw error;
+      if (tries >= 8) throw new Blocked();
+      await sleep(100);
+    }
+  }
 }
 
 /** @returns {Promise<Frame>} the committed main frame */
@@ -202,21 +336,34 @@ async function settle(/** @type {number} */ tabId) {
 
 /** Where the tab is after an action. A disallowed site is reported without its URL or title. */
 async function outcome(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
-  // A popup can close itself; the action still happened.
-  if (!(await chrome.tabs.get(tabId).catch(() => undefined))) return { tabId, closed: true };
   const frame = await mainFrame(tabId);
   if (!isAllowed(frame.url, sites)) return { tabId, leftAllowedSites: true };
   // A navigation can destroy the context mid-read; the action has still happened.
-  const title = await inPage(tabId, frame.frameId, () => document.title).catch(() => undefined);
+  const title = await inPage(tabId, frame.frameId, () => document.title).catch((error) => {
+    if (error instanceof Detached) throw error;
+    return undefined;
+  });
   // The document can change while its title is read: check again before returning either.
   const after = await mainFrame(tabId);
   if (!isAllowed(after.url, sites)) return { tabId, leftAllowedSites: true };
   return { tabId, url: after.url, title: after.loaderId === frame.loaderId ? title : undefined };
 }
 
+/** The outcome of an action, which may have closed its own tab, as popups do. */
+async function after(/** @type {number} */ tabId, /** @type {Request} */ request) {
+  if (!(await chrome.tabs.get(tabId).catch(() => undefined))) return { tabId, closed: true };
+  return reading(tabId, request, () => outcome(tabId, request.sites));
+}
+
 /** Refuses to act once the caller has given up, so a queued action cannot run late. */
 function checkDeadline(/** @type {Request} */ request) {
   if (Date.now() > request.deadline) throw new Refusal("the request expired before acting");
+}
+
+/** Called right before each state change, which from then on may have happened. */
+function startAction(/** @type {Request} */ request) {
+  checkDeadline(request);
+  request.acted = true;
 }
 
 async function pressEnter(/** @type {number} */ tabId) {
@@ -248,6 +395,7 @@ async function navigate(/** @type {Request} */ request) {
   if (!isAllowed(url, sites)) throw new Refusal("policy denies this URL: not in --allow-site");
   let tabId = params.tabId;
   const created = tabId === undefined;
+  const cancelsBefore = cancels;
   if (tabId === undefined) {
     checkDeadline(request);
     const tab = await chrome.tabs.create({ url: "about:blank", active: false }).catch(() => {
@@ -257,19 +405,30 @@ async function navigate(/** @type {Request} */ request) {
     await adopt(tabId);
   }
   try {
-    await attach(tabId);
-    const before = created ? await mainFrame(tabId) : await allowedFrame(tabId, sites);
-    checkDeadline(request);
+    // A cancel while the tab was being created could not release it yet.
+    if (created && cancels !== cancelsBefore) throw new Released();
+    await (created
+      ? attach(tabId)
+      : reading(tabId, request, () => allowedFrame(tabId, sites)));
+    const previous = documents.get(tabId)?.documentId;
+    startAction(request);
     snapshots.delete(tabId);
-    const started = await cdp(tabId, "Page.navigate", { url }, 15_000);
-    if (started.errorText) throw new Refusal(`navigation failed: ${started.errorText}`);
-    // Without a loader id the navigation stayed in the same document.
-    let loaded = !started.loaderId;
-    for (const end = Date.now() + 10_000; !loaded && Date.now() < end; await sleep(50)) {
-      const { loaderId } = await mainFrame(tabId);
-      loaded = loaderId !== before.loaderId && !!loads.get(tabId)?.has(loaderId);
+    let started;
+    try {
+      started = await cdp(tabId, "Page.navigate", { url }, 15_000);
+    } catch (error) {
+      // The new page can end the session before the reply does: the load signal decides.
+      if (!(error instanceof Detached)) throw error;
     }
-    const state = await outcome(tabId, sites);
+    if (started?.errorText) throw new Refusal(`navigation failed: ${started.errorText}`);
+    // Without a loader id the navigation stayed in the same document.
+    let loaded = !!started && !started.loaderId;
+    for (const end = Date.now() + 10_000; !loaded && Date.now() < end; await sleep(50)) {
+      const current = documents.get(tabId);
+      loaded = !!current?.loaded && current.documentId !== previous;
+    }
+    if (!started && documents.get(tabId)?.documentId === previous) throw new Detached();
+    const state = await after(tabId, request);
     if (!("url" in state)) {
       throw new Refusal("policy denies the result: the page left the allowed sites");
     }
@@ -284,8 +443,13 @@ async function navigate(/** @type {Request} */ request) {
   }
 }
 
-async function read(/** @type {number} */ tabId, /** @type {Request} */ { sites }) {
+async function read(/** @type {number} */ tabId, /** @type {Request} */ request) {
   await settle(tabId);
+  return reading(tabId, request, () => snapshot(tabId, request.sites));
+}
+
+/** Takes a new snapshot of the main frame; its refs replace the previous ones. */
+async function snapshot(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
   const frame = await allowedFrame(tabId, sites);
   const { executionContextId } = await cdp(tabId, "Page.createIsolatedWorld", {
     frameId: frame.frameId,
@@ -316,19 +480,20 @@ async function click(/** @type {number} */ tabId, /** @type {Request} */ request
   await allowedFrame(tabId, sites);
   const target = element(tabId, params.ref ?? "");
   const { x, y } = await target("point");
-  checkDeadline(request);
+  startAction(request);
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   // Hovering can change the layout, so hit test again right before pressing.
   const { newTab, ...point } = await target("point");
   await allowedFrame(tabId, sites);
-  checkDeadline(request);
+  startAction(request);
   children.delete(tabId);
   // A Command-click (DevTools modifier 4) opens a target=_blank link in a background tab.
   const mouse = { ...point, button: "left", clickCount: 1, modifiers: newTab ? 4 : 0 };
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...mouse, buttons: 1 });
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...mouse });
   await settle(tabId);
-  return { clicked: true, openedTabId: children.get(tabId), ...(await outcome(tabId, sites)) };
+  const state = await after(tabId, request);
+  return { clicked: true, openedTabId: children.get(tabId), ...state };
 }
 
 async function type(/** @type {number} */ tabId, /** @type {Request} */ request) {
@@ -336,49 +501,61 @@ async function type(/** @type {number} */ tabId, /** @type {Request} */ request)
   const text = params.text ?? "";
   await allowedFrame(tabId, sites);
   const target = element(tabId, params.ref ?? "");
-  checkDeadline(request);
+  startAction(request);
   const { select } = await target("write", text, !!params.submit);
   if (!select) {
     await target("verify", text);
     if (params.submit) {
       await allowedFrame(tabId, sites);
       await target("focused");
-      checkDeadline(request);
+      startAction(request);
       await pressEnter(tabId);
     }
   }
   await settle(tabId);
-  return { typed: true, submitted: !!params.submit, ...(await outcome(tabId, sites)) };
+  const state = await after(tabId, request);
+  return { typed: true, submitted: !!params.submit, ...state };
 }
 
 async function scroll(/** @type {number} */ tabId, /** @type {Request} */ request) {
   const { params, sites } = request;
-  const frame = await allowedFrame(tabId, sites);
-  const position = () => inPage(tabId, frame.frameId, () => Math.round(scrollY));
-  const before = await position();
-  const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
-  const distance = (params.pages ?? 1) * view.clientHeight;
-  await allowedFrame(tabId, sites);
-  checkDeadline(request);
+  const position = (/** @type {Frame} */ frame) =>
+    inPage(tabId, frame.frameId, () => Math.round(scrollY));
+  const start = await reading(tabId, request, async () => {
+    const frame = await allowedFrame(tabId, sites);
+    const before = await position(frame);
+    const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
+    await allowedFrame(tabId, sites);
+    return { frame, before, view };
+  });
+  const distance = (params.pages ?? 1) * start.view.clientHeight;
+  startAction(request);
   await cdp(tabId, "Input.dispatchMouseEvent", {
     type: "mouseWheel",
-    x: view.clientWidth / 2,
-    y: view.clientHeight / 2,
+    x: start.view.clientWidth / 2,
+    y: start.view.clientHeight / 2,
     deltaX: 0,
     deltaY: params.direction === "up" ? -distance : distance,
   });
   await sleep(500);
-  const after = await position();
-  // Checked after the read, so nothing from another document is returned.
-  if ((await allowedFrame(tabId, sites)).loaderId !== frame.loaderId) {
-    throw new Refusal("the page changed during the scroll: read it again");
-  }
+  const after = await reading(tabId, request, async () => {
+    const value = await position(start.frame);
+    // Checked after the read, so nothing from another document is returned.
+    if ((await allowedFrame(tabId, sites)).loaderId !== start.frame.loaderId) {
+      throw new Refusal("the page changed during the scroll: read it again");
+    }
+    return value;
+  });
   // Positions of the document; a scroll area under the center can move while these do not.
-  return { tabId, before, after };
+  return { tabId, before: start.before, after };
 }
 
-async function screenshot(/** @type {number} */ tabId, /** @type {Request} */ { sites }) {
+async function screenshot(/** @type {number} */ tabId, /** @type {Request} */ request) {
   await settle(tabId);
+  return reading(tabId, request, () => capture(tabId, request.sites));
+}
+
+async function capture(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
   const frame = await allowedFrame(tabId, sites);
   const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
   const ratio = await inPage(tabId, frame.frameId, () => devicePixelRatio);
@@ -408,7 +585,9 @@ async function screenshot(/** @type {number} */ tabId, /** @type {Request} */ { 
 async function close(/** @type {number} */ tabId, /** @type {Request} */ request) {
   // Attached, a beforeunload dialog is dismissed here instead of being shown to the user.
   await attach(tabId).catch(() => {});
-  checkDeadline(request);
+  // A blocked tab can still be closed, but not one that a cancel gave back to the user.
+  if (!(await owned).has(tabId)) throw new Released();
+  startAction(request);
   await chrome.tabs.remove(tabId);
   await sleep(200);
   if (await chrome.tabs.get(tabId).catch(() => undefined)) {
@@ -473,6 +652,11 @@ async function answer(/** @type {Request} */ request) {
       error instanceof Refusal
         ? error.message
         : `browser operation failed: ${String(error).replace(/[a-z-]+:\/\/[^\s"']*/gi, "<url>")}`;
+    // A lost session also takes the snapshot with it, which then reads as stale.
+    const lost = error instanceof Detached || error instanceof Released || message === STALE;
+    if (request.acted && lost) {
+      message += ". The action may have happened: check the page before trying again";
+    }
     const { tabId } = request.params;
     const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.sites);
     if (dismissed) message += ` (dismissed ${dismissed.map((d) => d.type).join(", ")} dialog)`;
@@ -493,18 +677,47 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     dialogs.set(tabId, list.slice(-5));
     // Dismiss, never accept.
     void cdp(tabId, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
-  } else if (method === "Page.lifecycleEvent" && event.name === "load") {
-    const seen = loads.get(tabId) ?? new Set();
-    loads.set(tabId, seen.add(event.loaderId));
   }
 });
+
+/** How often the user pressed Cancel. */
+let cancels = 0;
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   if (tabId === undefined) return;
-  // The user pressed Cancel on Chrome's banner: stop using the tab.
-  if (reason === "canceled_by_user") void release(tabId);
-  else forget(tabId);
+  // The user pressed Cancel on Chrome's banner, which stops all debugging.
+  if (reason === "canceled_by_user") {
+    cancels++;
+    return void releaseAll();
+  }
+  // Another extension's frame, or the tab closing. Attach again at once, so that page dialogs are
+  // dismissed for all but a moment. startSession() does nothing for a tab Friday does not own.
+  forget(tabId);
+  attach(tabId).catch(() => {});
+});
+
+/** Gives up every tab Friday owns right now: ends their sessions and stops removing frames. */
+async function releaseAll() {
+  for (const tabId of [...(await owned)]) {
+    void release(tabId).then(async () => {
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      await removeFrames({ tabId, allFrames: true }, true);
+    });
+  }
+}
+
+chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, documentId, url }) => {
+  if (!(await owned).has(tabId)) return;
+  if (frameId === 0 && /^https?:/.test(url)) documents.set(tabId, { documentId, loaded: false });
+  // As early as possible on each new document. A main frame restored from the back/forward cache
+  // brings its subframes back without events of their own.
+  void removeFrames(frameId === 0 ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] });
+});
+
+chrome.webNavigation.onCompleted.addListener(({ tabId, frameId, documentId }) => {
+  const current = documents.get(tabId);
+  if (frameId === 0 && current?.documentId === documentId) current.loaded = true;
 });
 
 /** The latest tab each Friday tab opened. @type {Map<number, number>} */

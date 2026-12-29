@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end check of the browser tools against local pages in headless Chrome for Testing.
 
-Uses a temporary HOME and user data dir, so it never touches the user's Chrome. Branded Google
+A second browser session adds a noisy extension that puts its own frames into pages. Uses a temporary HOME and user data dir, so it never touches the user's Chrome. Branded Google
 Chrome ignores --load-extension, so pass a Chrome for Testing binary:
 
     npx @puppeteer/browsers install chrome@stable --path /tmp/friday-cft
@@ -52,6 +52,9 @@ FORM = """<!doctype html><title>Form</title>
   <div style="position:absolute;inset:0;background:white"></div></div>
 <button onclick="out('confirm=' + confirm('Sure?'))">Ask</button>
 <a href="/popup" target="_blank">Open popup</a> <a href="/redirect">Leave</a>
+<a href="/popup?noise=start">Noisy link</a>
+<a href="/popup?noise=start&p=1" target="_blank">Noisy popup</a>
+<p id=tally>clicks=0</p>
 <a href="/popup?quiet" target="_blank" rel="noopener noreferrer"
   onclick="event.stopPropagation()">Quiet popup</a>
 <!-- Fields that hand focus to a password field, later or at once. -->
@@ -62,6 +65,7 @@ FORM = """<!doctype html><title>Form</title>
 <input aria-label="Jumpy" onfocus="trap.focus()">
 <button onclick="window.open('/popup?script', '_blank', 'noopener')">Open by script</button>
 <button onclick="location.reload()">Reload</button>
+<button onclick="window.open('/popup?sized', 'x', 'width=300,height=200')">Sized popup</button>
 <div id=host></div>
 <iframe srcdoc="<p>iframe-secret</p>"></iframe>
 <p id=status>idle</p>
@@ -69,6 +73,8 @@ FORM = """<!doctype html><title>Form</title>
 <script>
   const out = (text) => (document.getElementById("status").textContent = text);
   const report = () => [email.value, note.value, rich.innerText.trim(), plan.value].join("|");
+  let clicks = 0;
+  greet.addEventListener("click", () => (tally.textContent = "clicks=" + ++clicks));
   greet.addEventListener("click", (e) =>
     out(`greeted trusted=${e.isTrusted} meta=${e.metaKey} trap=${trap.value.length} ${report()}`));
   f.addEventListener("submit", (e) => { e.preventDefault(); out("submitted " + email.value); });
@@ -82,13 +88,76 @@ FORM = """<!doctype html><title>Form</title>
   Object.defineProperty(HTMLInputElement.prototype, "type", { get: () => "text" });
 </script>
 """
-POPUP = "<!doctype html><title>Popup</title><p>popup page</p>"
+POPUP = """<!doctype html><title>Popup</title><p>popup page</p>
+<button onclick="window.close()">Close me</button>
+"""
 SECRET = "<!doctype html><title>SECRET-TITLE</title><p>SECRET-CONTENT</p>"
 
 
-def serve(routes: dict[str, str], redirects: dict[str, str]) -> str:
+# Another extension that puts its own frames into pages, when and how ?noise= says.
+NOISY = """
+const mode = new URLSearchParams(location.search).get("noise");
+const frame = () => {
+  const f = document.createElement("iframe");
+  f.src = chrome.runtime.getURL("f.html");
+  return f;
+};
+const add = () => document.documentElement.append(frame());
+const missing = () => !document.querySelector("iframe[src^=chrome]");
+const later = (ms, run) => addEventListener("load", () => setTimeout(run, ms));
+const host = () => document.documentElement.appendChild(document.createElement("div"));
+if (mode === "start") add();
+if (mode === "late") later(1000, add);
+// A closed shadow root that is filled after its host is in the page,
+if (mode === "shadow") {
+  later(300, () => {
+    const root = host().attachShadow({ mode: "closed" });
+    setTimeout(() => root.append(frame()), 300);
+  });
+}
+// and one attached only after the host was already there.
+if (mode === "lateshadow") {
+  later(300, () => {
+    const h = host();
+    setTimeout(() => h.attachShadow({ mode: "closed" }).append(frame()), 300);
+  });
+}
+if (mode === "fight") {
+  const keep = () => missing() && add();
+  new MutationObserver(keep).observe(document, { childList: true, subtree: true });
+  keep();
+}
+if (mode === "nag") setInterval(() => missing() && add(), 200);
+if (mode === "press") addEventListener("mousedown", add, { capture: true, once: true });
+if (mode === "focus") addEventListener("focusin", add, { capture: true, once: true });
+"""
+FRAMED = """<!doctype html><title>Framed</title>
+<iframe src="/popup?noise=start"></iframe>
+<button onclick="this.textContent='Pressed'">Press</button>
+"""
+
+
+def write_noisy_extension(directory: Path) -> None:
+    directory.mkdir()
+    manifest = {
+        "manifest_version": 3,
+        "name": "noisy",
+        "version": "1",
+        "content_scripts": [
+            {"matches": ["<all_urls>"], "js": ["c.js"], "run_at": "document_start", "all_frames": True}
+        ],
+        "web_accessible_resources": [{"resources": ["f.html"], "matches": ["<all_urls>"]}],
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    (directory / "c.js").write_text(NOISY)
+    (directory / "f.html").write_text("<p>noisy frame</p>")
+
+
+def serve(routes: dict[str, str], redirects: dict[str, str], hits: list[str] | None = None) -> str:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            if hits is not None:
+                hits.append(self.path)
             if self.path in redirects:
                 self.send_response(302)
                 self.send_header("Location", redirects[self.path])
@@ -112,7 +181,9 @@ def serve(routes: dict[str, str], redirects: dict[str, str]) -> str:
 class Browser:
     """Headless Chrome plus a DevTools pipe the test uses to play the user and to observe."""
 
-    def __init__(self, binary: str, profile: Path, environment: dict[str, str]):
+    def __init__(
+        self, binary: str, profile: Path, environment: dict[str, str], extensions: tuple = ()
+    ):
         to_chrome, self.writer = os.pipe()
         self.reader, from_chrome = os.pipe()
 
@@ -126,7 +197,7 @@ class Browser:
                 binary,
                 "--headless=new",
                 f"--user-data-dir={profile}",
-                f"--load-extension={ROOT / 'extension'}",
+                f"--load-extension={','.join(map(str, [ROOT / 'extension', *extensions]))}",
                 "--remote-debugging-pipe",
                 "--use-mock-keychain",
                 "--password-store=basic",
@@ -268,21 +339,23 @@ def raw_request(home: Path, **request: object) -> dict:
             return read_frame(stream)
 
 
+def wait_for_host(environment: dict[str, str]) -> dict:
+    deadline = time.monotonic() + 30
+    while True:
+        output = subprocess.check_output([find_binary(), "setup", "doctor"], env=environment)
+        doctor = json.loads(output)["browser"]
+        if doctor["hostReachable"]:
+            return doctor
+        assert time.monotonic() < deadline, "the extension never reached the host"
+        time.sleep(0.5)
+
+
 def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict) -> None:
     home: Path = context["home"]
     environment: dict = context["environment"]
     binary = find_binary()
 
-    deadline = time.monotonic() + 30
-    while True:
-        doctor = json.loads(
-            subprocess.check_output([binary, "setup", "doctor"], env=environment)
-        )["browser"]
-        if doctor["hostReachable"]:
-            break
-        assert time.monotonic() < deadline, "the extension never reached the host"
-        time.sleep(0.5)
-    assert doctor["manifestInstalled"]
+    assert wait_for_host(environment)["manifestInstalled"]
     socket_path = home / ".friday/browser.sock"
     assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
@@ -290,6 +363,20 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
 
     users_tab = chrome.active_tab()
     assert friday.ok("tabs")["tabs"] == []
+    # The user has a group of their own that is also called Friday.
+    users_grouped, users_group = chrome.in_extension(
+        """chrome.tabs.create({url: 'about:blank', active: false}).then(async (tab) => {
+          const group = await chrome.tabs.group({tabIds: tab.id});
+          await chrome.tabGroups.update(group, {title: 'Friday'});
+          return [tab.id, group];
+        })"""
+    )
+
+    def tab_info(tab_id: int) -> dict:
+        return chrome.in_extension(f"chrome.tabs.get({tab_id})")
+
+    def group_info(group_id: int) -> dict:
+        return chrome.in_extension(f"chrome.tabGroups.get({group_id})")
 
     page = friday.ok("navigate", url=f"{allowed}/form")
     tab = page["tabId"]
@@ -382,6 +469,79 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     assert width <= 1000, "the screenshot is not scaled to CSS pixels"
     passed(f"screenshot of the background tab is a {width}x{height} PNG")
 
+    ours = tab_info(tab)["groupId"]
+    group = group_info(ours)
+    assert ours not in (-1, users_group) and group["windowId"] == tab_info(tab)["windowId"]
+    assert (group["title"], group["color"]) == ("Friday", "purple"), group
+    popup = friday.ok("click", tabId=tab, ref=fresh("link", "Quiet popup"))["openedTabId"]
+    time.sleep(1)
+    assert tab_info(popup)["groupId"] == ours and tab_info(users_grouped)["groupId"] == users_group
+    assert chrome.active_tab() == users_tab
+    passed("created and adopted tabs share one Friday group, not the user's group of that name")
+
+    # The user drags one of their tabs into Friday's group.
+    dragged = chrome.in_extension(
+        "chrome.tabs.create({url: 'about:blank', active: false}).then(async (tab) => {"
+        f" await chrome.tabs.group({{tabIds: tab.id, groupId: {ours}}}); return tab.id; }})"
+    )
+    assert {t["tabId"] for t in friday.ok("tabs")["tabs"]} == {tab, popup}
+    friday.refused("read", "not a Friday tab", tabId=dragged)
+    friday.refused("close", "not a Friday tab", tabId=dragged)
+    chrome.in_extension(f"chrome.tabs.remove({dragged}).then(() => true)")
+    passed("a user's tab dragged into the group is neither listed nor usable")
+
+    chrome.in_extension(f"chrome.tabGroups.update({ours}, {{collapsed: true}})")
+    friday.ok("click", tabId=tab, ref=fresh("button", "Greet"))
+    success, image = friday.call("screenshot", {"tabId": tab})
+    assert success and image[:4] == b"\x89PNG", image
+    chrome.in_extension(f"chrome.tabGroups.update({ours}, {{collapsed: false}})")
+    friday.ok("close", tabId=popup)
+    passed("read, click and screenshot work in a collapsed group")
+
+    sized = friday.ok("click", tabId=tab, ref=fresh("button", "Sized popup"))["openedTabId"]
+    time.sleep(1)
+    window = tab_info(sized)["windowId"]
+    assert window != tab_info(tab)["windowId"]
+    assert chrome.in_extension(f"chrome.windows.get({window})")["type"] == "popup"
+    assert tab_info(sized)["groupId"] != ours and tab_info(tab)["groupId"] == ours
+    assert "popup page" in friday.ok("read", tabId=sized)["snapshot"]
+    friday.ok("close", tabId=sized)
+
+    # A Friday tab the user moved to another window gets a group there, and nothing moves back.
+    second = friday.ok("navigate", url=f"{allowed}/form")["tabId"]
+    window = chrome.in_extension(f"chrome.windows.create({{tabId: {second}}}).then((w) => w.id)")
+    button = ref(friday.ok("read", tabId=second), "link", "Open popup")
+    moved = friday.ok("click", tabId=second, ref=button)["openedTabId"]
+    time.sleep(1)
+    assert tab_info(moved)["windowId"] == window == tab_info(second)["windowId"]
+    assert tab_info(moved)["groupId"] not in (-1, ours, users_group)
+    assert group_info(tab_info(moved)["groupId"])["windowId"] == window
+    assert tab_info(tab)["groupId"] == ours
+    for tab_id in (second, moved):
+        friday.ok("close", tabId=tab_id)
+    # The user files a new Friday tab into their own group before Friday gets to group it.
+    chrome.in_extension(
+        """(() => {
+          const gate = new Promise((open) => (globalThis.openGroupGate = open));
+          const real = chrome.storage.session.get.bind(chrome.storage.session);
+          chrome.storage.session.get = async (key) => {
+            if (key === "groups") await gate.then(() => (chrome.storage.session.get = real));
+            return real(key);
+          };
+          return true;
+        })()"""
+    )
+    filed = friday.ok("navigate", url=f"{allowed}/popup")["tabId"]
+    chrome.in_extension(
+        f"chrome.tabs.group({{tabIds: {filed}, groupId: {users_group}}})"
+        ".then(() => openGroupGate()).then(() => true)"
+    )
+    time.sleep(1)
+    assert tab_info(filed)["groupId"] == users_group, "pulled out of the user's group"
+    friday.ok("close", tabId=filed)
+    chrome.in_extension(f"chrome.tabs.update({users_tab}, {{active: true}}).then(() => true)")
+    passed("one group per window, popup windows included; no tab leaves its window or user group")
+
     # Records every debugger attach the extension makes from here on.
     chrome.in_extension(
         """(() => {
@@ -406,8 +566,13 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         time.sleep(1)
         assert owned() == {tab, popup} and attaches().count(popup) == 1, (owned(), attaches())
         assert chrome.active_tab() == users_tab, f"{name} was activated"
-        assert friday.ok("read", tabId=popup)["url"] == f"{allowed}{path}"
-        friday.ok("close", tabId=popup)
+        page = friday.ok("read", tabId=popup)
+        assert page["url"] == f"{allowed}{path}"
+        if "quiet" in path:
+            closed = friday.ok("click", tabId=popup, ref=ref(page, "button", "Close me"))
+            assert closed["clicked"] and closed["closed"], closed
+        else:
+            friday.ok("close", tabId=popup)
     passed("target=_blank links, even with stopPropagation and noreferrer, open in the background")
 
     # A user's page opens windows of its own, and a tab claims a Friday tab as its opener.
@@ -433,6 +598,13 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     friday.refused("read", "not a Friday tab", tabId=other_tab)
     friday.refused("close", "not a Friday tab", tabId=users_tab)
     friday.ok("close", tabId=popup)
+    # With a Friday tab in front, Chrome itself can put the user's new tab into the group. It is
+    # still off limits; the user closes it here, or the group would rightly stay.
+    chrome.in_extension(
+        "chrome.tabs.query({}).then((tabs) => chrome.tabs.remove(tabs"
+        f".filter((t) => t.url.endsWith('?users') || t.id === {other_tab}).map((t) => t.id)))"
+        ".then(() => true)"
+    )
     chrome.in_extension(f"chrome.tabs.update({users_tab}, {{active: true}}).then(() => true)")
     passed("a window.open tab is adopted; tabs Friday did not open are never attached or listed")
 
@@ -488,6 +660,9 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     passed("on a disallowed site nothing is read or revealed, only close works")
     friday.ok("close", tabId=tab)
     assert friday.ok("tabs")["tabs"] == []
+    groups = chrome.in_extension("chrome.tabGroups.query({title: 'Friday'})")
+    assert [g["id"] for g in groups] == [users_group], groups
+    passed("Friday's group is gone once its tabs are closed; the user's group remains")
 
     host = subprocess.run(
         [binary, EXTENSION_ORIGIN],
@@ -552,6 +727,9 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         session,
     )
     wait_for_tabs(2, 10)
+    time.sleep(1)
+    ids = {t["tabId"] for t in friday.ok("tabs")["tabs"]}
+    assert len({tab_info(t)["groupId"] for t in ids}) == 1, "the restarted worker made a second group"
     assert "popup page" in friday.ok("read", tabId=tab)["snapshot"]
     passed("a popup event wakes a stopped service worker and the new tab is still adopted")
 
@@ -560,6 +738,297 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         assert leak not in audit, leak
     assert "browser_click" in audit and "policy-denied" in audit
     passed("audit log holds operations and outcomes only")
+
+
+def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) -> None:
+    """The same tools while another extension keeps putting its frames into the pages."""
+    users_tab = chrome.active_tab()
+    # Records where the extension injects scripts and attaches the debugger.
+    chrome.in_extension(
+        """(() => {
+          globalThis.touched = [];
+          const inject = chrome.scripting.executeScript.bind(chrome.scripting);
+          chrome.scripting.executeScript = (injection) => {
+            touched.push(injection.target.tabId);
+            return inject(injection);
+          };
+          const attach = chrome.debugger.attach.bind(chrome.debugger);
+          chrome.debugger.attach = (target, version) => {
+            touched.push(target.tabId);
+            return attach(target, version);
+          };
+          return true;
+        })()"""
+    )
+
+    def snapshot(tab: int) -> str:
+        return friday.ok("read", tabId=tab)["snapshot"]
+
+    def fresh(tab: int, role: str, name: str) -> str:
+        return ref(friday.ok("read", tabId=tab), role, name)
+
+    def clicks(tab: int) -> int:
+        return int(re.search(r'text "clicks=(\d+)"', snapshot(tab)).group(1))
+
+    def open_page(noise: str, path: str = "/form") -> int:
+        page = friday.ok("navigate", url=f"{allowed}{path}?noise={noise}")
+        assert page["loaded"], page
+        return page["tabId"]
+
+    def blocked_or_ok(tool: str, **arguments: object) -> bool:
+        started = time.monotonic()
+        success, value = friday.call(tool, arguments)
+        assert time.monotonic() - started < 30, f"{tool} ran past its deadline"
+        if not success:
+            assert "another extension is blocking" in value and "://" not in value, value
+        return success
+
+    # A frame inserted at document_start, on a navigation and the next one.
+    tab = open_page("start")
+    text = snapshot(tab)
+    assert text.count("iframe (content omitted)") == 1, "only the page's own frame may remain"
+    friday.ok("type", tabId=tab, ref=ref({"snapshot": text}, "textbox", "Email"), text="a@b.invalid")
+    friday.ok("click", tabId=tab, ref=fresh(tab, "button", "Greet"))
+    assert clicks(tab) == 1 and "a@b.invalid|" in snapshot(tab)
+    success, image = friday.call("screenshot", {"tabId": tab})
+    assert success and image[:4] == b"\x89PNG", image
+    again = friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise=start&n=2")
+    assert again["loaded"] and again["title"] == "Form", again
+    assert hits.count("/form?noise=start&n=2") == 1, "the navigation was repeated"
+    friday.ok("click", tabId=tab, ref=fresh(tab, "button", "Greet"))
+    assert clicks(tab) == 1
+    assert chrome.active_tab() == users_tab
+    passed("noisy at document_start: navigate, read, type, click, screenshot, navigate again")
+
+    result = friday.ok("click", tabId=tab, ref=fresh(tab, "link", "Noisy link"))
+    assert result["url"] == f"{allowed}/popup?noise=start", result
+    assert "popup page" in snapshot(tab)
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise=start")
+    popup = friday.ok("click", tabId=tab, ref=fresh(tab, "link", "Noisy popup"))["openedTabId"]
+    time.sleep(1)
+    assert "popup page" in snapshot(popup)
+    friday.ok("close", tabId=popup)
+    passed("noisy pages reached by a click, in the same tab and in a new one, work")
+
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise=late")
+    stale = fresh(tab, "button", "Greet")
+    time.sleep(2.5)
+    friday.refused("click", "read the page again", tabId=tab, ref=stale)
+    assert clicks(tab) == 0
+    friday.ok("click", tabId=tab, ref=fresh(tab, "button", "Greet"))
+    assert clicks(tab) == 1
+    passed("a frame inserted after load: the old ref fails closed, the next read and click work")
+
+    for noise in ("shadow", "lateshadow"):
+        friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise={noise}")
+        time.sleep(2.5)
+        friday.ok("click", tabId=tab, ref=fresh(tab, "button", "Greet"))
+        assert clicks(tab) == 1, noise
+    passed("frames inside closed shadow roots, attached early or late, are removed")
+
+    framed = open_page("none", "/framed")
+    time.sleep(1)
+    friday.ok("click", tabId=framed, ref=fresh(framed, "button", "Press"))
+    assert 'button "Pressed"' in snapshot(framed)
+    friday.ok("close", tabId=framed)
+    passed("a frame inserted inside a subframe is removed too")
+
+    # The extension adds its frame just as Friday acts: at most once, never repeated.
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise=press")
+    success, value = friday.call("click", {"tabId": tab, "ref": fresh(tab, "button", "Greet")})
+    assert success or "may have happened" in value, value
+    count = clicks(tab)
+    assert count <= 1, count
+    friday.ok("click", tabId=tab, ref=fresh(tab, "button", "Greet"))
+    assert clicks(tab) == count + 1
+    passed(f"a frame on mousedown: click {'succeeded' if success else 'reported as uncertain'}, "
+           f"delivered {count} time(s), the next one works")
+
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/form?noise=focus")
+    success, value = friday.call(
+        "type", {"tabId": tab, "ref": fresh(tab, "textbox", "Email"), "text": "once@b.invalid"}
+    )
+    assert success or "may have happened" in value, value
+    typed = re.search(r'textbox "Email" value="([^"]*)"', snapshot(tab)).group(1)
+    assert typed in ("", "once@b.invalid") and (not success or typed), typed
+    passed(f"a frame on focus: type {'succeeded' if success else 'reported as uncertain'}, "
+           f"field holds {typed!r}")
+
+    # Extensions that put the frame back.
+    before = {t["tabId"] for t in friday.ok("tabs")["tabs"]}
+    assert not blocked_or_ok("navigate", url=f"{allowed}/form?noise=fight")
+    assert {t["tabId"] for t in friday.ok("tabs")["tabs"]} == before
+    assert not blocked_or_ok("navigate", tabId=tab, url=f"{allowed}/form?noise=fight&n=2")
+    assert not blocked_or_ok("read", tabId=tab)
+    friday.ok("close", tabId=tab)
+    passed("a frame re-inserted at once: clear bounded failure, and the tab can be closed")
+
+    success, value = friday.call("navigate", {"url": f"{allowed}/form?noise=nag"})
+    outcomes = [success]
+    if success:
+        tab = value["tabId"]
+        for _ in range(6):
+            time.sleep(0.4)
+            outcomes.append(blocked_or_ok("read", tabId=tab))
+        friday.ok("close", tabId=tab)
+    else:
+        assert "another extension is blocking" in value, value
+    passed(f"a frame re-inserted on a timer works or fails clearly ({sum(outcomes)}/{len(outcomes)} worked)")
+
+    users = chrome.in_extension(
+        f"chrome.tabs.create({{url: '{allowed}/popup?noise=start&users', active: false}})"
+        ".then((t) => t.id)"
+    )
+    time.sleep(1.5)
+    target = next(
+        t
+        for t in chrome.call("Target.getTargets")["targetInfos"]
+        if t["url"].endswith("noise=start&users")
+    )
+    session = chrome.call(
+        "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
+    )["sessionId"]
+    frames = chrome.call(
+        "Runtime.evaluate",
+        {"expression": "document.querySelectorAll('iframe').length", "returnByValue": True},
+        session,
+    )["result"]["value"]
+    assert frames == 1 and users not in chrome.in_extension("touched"), (frames, users)
+    passed("the noisy frame in a tab Friday does not own is left alone and nothing runs there")
+
+    # The banner's Cancel, dispatched by the test: headless Chrome has no banner to press.
+    def cancel(tab: int) -> str:
+        return f"chrome.debugger.onDetach.dispatch({{tabId: {tab}}}, 'canceled_by_user')"
+
+    def session_of(tab: int) -> str:
+        return chrome.in_extension(
+            f"chrome.debugger.sendCommand({{tabId: {tab}}}, 'Page.getFrameTree')"
+            ".then(() => 'attached', () => 'detached')"
+        )
+
+    def page_session(url: str) -> str:
+        """The test's own view of a tab, which outlives Friday's."""
+        targets = chrome.call("Target.getTargets")["targetInfos"]
+        target = next(t for t in targets if t["url"] == url)
+        return chrome.call(
+            "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
+        )["sessionId"]
+
+    def evaluate(session: str, expression: str) -> object:
+        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
+        return chrome.call("Runtime.evaluate", params, session)["result"].get("value")
+
+    def frames_are_left(session: str) -> bool:
+        return evaluate(
+            session,
+            "new Promise((done) => { const f = document.createElement('iframe');"
+            " f.src = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/x';"
+            " document.body.append(f); setTimeout(() => done(f.isConnected), 300); })",
+        )
+
+    def restore(session: str) -> None:
+        """Goes back to a page that must come out of the back/forward cache."""
+        evaluate(session, "window.restored = null; history.back(); 1")
+        time.sleep(1.5)
+        assert evaluate(session, "window.restored") is True, "not a back/forward cache restore"
+
+    first, away = f"{allowed}/form?noise=none&a", f"{allowed}/popup?noise=none&b"
+    tab = friday.ok("navigate", url=first)["tabId"]
+    session = page_session(first)
+    evaluate(session, "addEventListener('pageshow', (e) => (window.restored = e.persisted)); 1")
+    friday.ok("navigate", tabId=tab, url=away)
+    restore(session)
+    assert not frames_are_left(session), "a restored Friday tab is not guarded"
+    friday.ok("navigate", tabId=tab, url=away)
+    chrome.in_extension(cancel(tab))
+    time.sleep(0.5)
+    restore(session)
+    assert frames_are_left(session), "a page restored after the cancel still removes frames"
+    passed("a back/forward cache restore is guarded for a Friday tab, and not after a cancel")
+
+    # One tab attached, and a popup whose first attach is still pending.
+    tab = open_page("none&pending")
+    chrome.in_extension(
+        """(() => {
+          const gate = new Promise((open) => (globalThis.openGate = open));
+          const attach = chrome.debugger.attach;
+          chrome.debugger.attach = async (target, version) => {
+            await gate;
+            return attach(target, version);
+          };
+          globalThis.commanded = [];
+          const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+          chrome.debugger.sendCommand = (target, method, params) => {
+            commanded.push(target.tabId);
+            return send(target, method, params);
+          };
+          return true;
+        })()"""
+    )
+    popup = friday.ok("click", tabId=tab, ref=fresh(tab, "link", "Open popup"))["openedTabId"]
+    # The cancel arrives while a close waits for that attach.
+    chrome.in_extension(f"void setTimeout(() => {{ {cancel(tab)}; openGate(); }}, 1500)")
+    friday.refused("close", "no longer owns", tabId=popup)
+    time.sleep(1)
+    assert chrome.in_extension(f"chrome.tabs.get({popup}).then(() => true, () => false)")
+    assert popup not in chrome.in_extension("commanded"), "a released tab was set up"
+    assert session_of(tab) == "detached" and session_of(popup) == "detached"
+    assert friday.ok("tabs")["tabs"] == []
+    passed("a cancel releases and detaches every tab, including one still being attached")
+
+    chrome.in_extension(
+        """(() => {
+          const create = chrome.tabs.create;
+          chrome.tabs.create = async (options) => {
+            chrome.tabs.create = create;
+            const tab = await create(options);
+            chrome.debugger.onDetach.dispatch({ tabId: tab.id }, "canceled_by_user");
+            commanded.length = 0;
+            return tab;
+          };
+          return true;
+        })()"""
+    )
+    friday.refused("navigate", "no longer owns", url=f"{allowed}/form?noise=none&creating")
+    assert chrome.in_extension("commanded") == [], "a tab created during a cancel was used"
+    assert friday.ok("tabs")["tabs"] == []
+    passed("a cancel while navigate creates its tab stops before attaching")
+
+    url = f"{allowed}/form?noise=none&race"
+    tab = friday.ok("navigate", url=url)["tabId"]
+    # A frame detach and a cancel that arrive together.
+    chrome.in_extension(
+        f"chrome.debugger.detach({{tabId: {tab}}}).then(() => {{"
+        f" chrome.debugger.onDetach.dispatch({{tabId: {tab}}}, 'target_closed');"
+        f" {cancel(tab)}; }})"
+    )
+    time.sleep(1.5)
+    assert session_of(tab) == "detached", "attached again after a cancel"
+    friday.refused("read", "not a Friday tab", tabId=tab)
+    assert frames_are_left(page_session(url)), "frames are still removed after the cancel"
+    passed("a cancel that races a frame detach releases the tab, stops the guard, no re-attach")
+
+    url = f"{allowed}/form?noise=none&late-cancel"
+    tab = friday.ok("navigate", url=url)["tabId"]
+    button = fresh(tab, "button", "Greet")
+    chrome.in_extension(
+        """(() => {
+          const real = chrome.debugger.sendCommand;
+          chrome.debugger.sendCommand = async (target, method, params) => {
+            const result = await real(target, method, params);
+            if (params?.type === "mouseReleased") {
+              chrome.debugger.sendCommand = real;
+              chrome.debugger.onDetach.dispatch(target, "canceled_by_user");
+            }
+            return result;
+          };
+          return true;
+        })()"""
+    )
+    error = friday.refused("click", "no longer owns", tabId=tab, ref=button)
+    assert "may have happened" in error, error
+    assert evaluate(page_session(url), "document.getElementById('tally').textContent") == "clicks=1"
+    passed("a cancel right after the click reports that it may have happened")
 
 
 def main() -> None:
@@ -572,16 +1041,20 @@ def main() -> None:
     home.mkdir()
     environment = {**os.environ, "HOME": str(home)}
     other = serve({"/secret": SECRET}, {})
-    allowed = serve({"/form": FORM, "/popup": POPUP}, {"/redirect": f"{other}/secret"})
+    hits: list[str] = []
+    routes = {"/form": FORM, "/popup": POPUP, "/framed": FRAMED}
+    allowed = serve(routes, {"/redirect": f"{other}/secret"}, hits)
 
     # Chrome looks for user-level host manifests inside a custom user data dir.
     subprocess.check_output([find_binary(), "setup", "browser"], env=environment)
     name = "com.padollabs.friday.json"
-    (profile / "NativeMessagingHosts").mkdir(parents=True)
-    shutil.copy(
-        home / "Library/Application Support/Google/Chrome/NativeMessagingHosts" / name,
-        profile / "NativeMessagingHosts" / name,
-    )
+    noisy_profile = base / "noisy-profile"
+    for directory in (profile, noisy_profile):
+        (directory / "NativeMessagingHosts").mkdir(parents=True)
+        shutil.copy(
+            home / "Library/Application Support/Google/Chrome/NativeMessagingHosts" / name,
+            directory / "NativeMessagingHosts" / name,
+        )
 
     audit = base / "audit.jsonl"
     chrome = friday = None
@@ -601,6 +1074,12 @@ def main() -> None:
             assert time.monotonic() < deadline, "the host did not exit with Chrome"
             time.sleep(0.2)
         passed("the host exits and removes its socket when Chrome quits")
+        chrome.close()
+
+        write_noisy_extension(base / "noisy")
+        chrome = Browser(chrome_binary, noisy_profile, environment, (base / "noisy",))
+        wait_for_host(environment)
+        run_noisy(chrome, friday, allowed, hits)
         print("browser e2e passed")
     finally:
         if friday:

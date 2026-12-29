@@ -77,11 +77,14 @@ Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and
 The tools are `friday_browser_tabs`, `_navigate`, `_read`, `_click`, `_type`, `_scroll`, `_screenshot` and `_close`.
 
 - Friday touches only tabs it opened and tabs those open. Your other tabs are never listed or read.
+- Friday's tabs sit in a purple tab group named "Friday", one per window. The group is only a label: a tab of yours that ends up in it stays off limits.
 - Without `--allow-site` every browser tool is denied. An origin is an exact scheme, host and port, with no wildcards; `https://www.example.com` is a different site from `https://example.com`. A tab that leaves the allowed sites can only be listed (without URL or title) and closed.
 - Click and type need `--write`. Navigate, scroll and close do not, and opening a URL can itself change things on a badly built site.
 - Refs from `read` are good until the next read or navigation. Password fields are never read or filled. JavaScript dialogs are dismissed, never accepted.
 - Chrome shows its "started debugging this browser" banner while tabs are in use. Cancel on it releases them.
 - Page content is untrusted input to your agent.
+
+Chrome stops an extension from debugging a page that contains another extension's frame, which password managers, translators and similar extensions insert. Friday removes those frames, in its own tabs only, and attaches again. That is why it asks for the `scripting` permission and access to `http` and `https` sites. In those tabs the other extension's popup or menu will not appear; reload the tab yourself if you take it over after cancelling Friday.
 
 How it works: the extension starts the same executable as its native messaging host, which listens on `~/.friday/browser.sock` (owner only). The policy limits MCP clients, not other programs running as you, which can also reach that socket.
 
@@ -93,6 +96,7 @@ How it works: the extension starts the same executable as its native messaging h
 - `select` opens the pop-up's menu briefly. Combo boxes are not supported.
 - Screenshots use `CGWindowListCreateImage`, which Apple has deprecated.
 - Browser: Google Chrome and one profile at a time. Iframe content is not read or clickable, though screenshots show it. No file uploads, and downloads a click starts are not controlled.
+- Browser: when another extension inserts its frame just as Friday clicks or types, the call reports that the action may have happened and is not repeated. An extension that does so on every focus or mouse press makes `type` report this each time, and `submit` or the click may not go through. Turn that extension off for the site. A page dialog that opens in the moment Friday is detached is not dismissed or reported by Friday.
 - Browser: a click on a `target=_blank` link is sent as Command-click, so it opens in the background. Anything else that opens a tab or window (`window.open` from a script, a form with a target, a named link target) can bring it to the front. Friday still adopts it.
 
 ## Development
