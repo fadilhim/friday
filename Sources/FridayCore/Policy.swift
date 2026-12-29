@@ -14,8 +14,13 @@ package struct ExecutionPolicy: Sendable {
 
   package let writeAccess: WriteAccess
   package let allowedBundles: Set<String>
-  /// Canonical origins the browser tools may touch. Empty denies every browser tool.
+  /// Canonical origins the browser tools may touch. Without these or `allowsAllSites`, every
+  /// browser tool is denied.
   package let allowedSites: Set<String>
+  /// The browser tools may touch any http or https site.
+  package let allowsAllSites: Bool
+  /// Hosts the browser tools never touch, nor their subdomains. Wins over both of the above.
+  package let blockedSites: Set<String>
   package let allowsScreenshots: Bool
   package let dryRun: Bool
   package let maxActions: Int
@@ -39,6 +44,8 @@ package struct ExecutionPolicy: Sendable {
     var dryRun = false
     var bundles = Set<String>()
     var sites = Set<String>()
+    var allSites = false
+    var blocked = Set<String>()
     var maxActions: Int?
     var auditPath: String?
 
@@ -82,6 +89,13 @@ package struct ExecutionPolicy: Sendable {
         bundles.insert(value)
       case "allow-site":
         sites.insert(try siteOrigin(try requireValue()))
+      case "allow-all-sites":
+        guard inlineValue == nil else {
+          throw CLIError("--allow-all-sites does not take a value", code: 2)
+        }
+        allSites = true
+      case "block-site":
+        blocked.insert(try blockedHost(try requireValue()))
       case "allow-screenshot":
         guard inlineValue == nil else {
           throw CLIError("--allow-screenshot does not take a value", code: 2)
@@ -111,9 +125,10 @@ package struct ExecutionPolicy: Sendable {
     guard !(write && readOnly) else {
       throw CLIError("--write and --read-only cannot be combined", code: 2)
     }
-    if write && bundles.isEmpty && sites.isEmpty {
+    if write && bundles.isEmpty && sites.isEmpty && !allSites {
       throw CLIError(
-        "--write requires at least one --allow-bundle <bundle id> or --allow-site <origin>",
+        "--write requires at least one --allow-bundle <bundle id>, --allow-site <origin> "
+          + "or --allow-all-sites",
         code: 2)
     }
 
@@ -128,7 +143,7 @@ package struct ExecutionPolicy: Sendable {
     } else {
       if readOnly {
         self.writeAccess = .readOnly
-      } else if write || !bundles.isEmpty || !sites.isEmpty {
+      } else if write || !bundles.isEmpty || !sites.isEmpty || allSites || !blocked.isEmpty {
         self.writeAccess = .allowList
       } else {
         self.writeAccess = .unrestricted
@@ -139,6 +154,8 @@ package struct ExecutionPolicy: Sendable {
     }
     self.allowedBundles = bundles
     self.allowedSites = sites
+    self.allowsAllSites = allSites
+    self.blockedSites = blocked
     self.dryRun = dryRun
     self.auditPath = auditPath
   }

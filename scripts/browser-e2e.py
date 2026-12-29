@@ -783,6 +783,91 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     passed("audit log holds operations and outcomes only")
 
 
+# A blocked site's button that tells the page around it about any input it gets.
+PAY = """<!doctype html><title>Pay</title><body style="margin:0;height:3000px;background:gold">
+<script>
+  for (const type of ["mousemove", "mousedown", "wheel"])
+    addEventListener(type, () => parent.postMessage(type, "*"));
+</script>"""
+
+# A control that holds that button in a closed shadow root, in the middle of a scrolled page.
+EMBED = """<!doctype html><title>Embed</title><body style="margin:0">
+<p id=touched style="margin:0">untouched</p><div style="height:900px"></div>
+<div id=pay role=button aria-label="Pay" style="height:300px"></div>
+<div style="height:3000px"></div>
+<script>
+  const full = location.search === "?full";
+  pay.attachShadow({ mode: "closed" }).innerHTML = `<iframe src="PAY_URL" style="border:0;` +
+    (full ? "position:fixed;inset:0;width:100vw;height:100vh" : "width:100%;height:300px") +
+    `"></iframe>`;
+  addEventListener("message", (e) => (touched.textContent = "touched by " + e.data));
+</script>"""
+
+
+def run_rules(friday: Friday, allowed: str, other: str, audit: Path) -> None:
+    """--allow-all-sites with --block-site, on *.localhost names that Chrome resolves itself."""
+    port = other.rsplit(":", 1)[1]
+    blocked = f"http://blocked.localhost:{port}"
+
+    def open_tabs() -> set[int]:
+        return {t["tabId"] for t in friday.ok("tabs")["tabs"]}
+
+    before = open_tabs()
+    tab = friday.ok("navigate", url=f"{allowed}/links")["tabId"]
+    assert friday.ok("navigate", tabId=tab, url=f"{other}/secret")["title"] == "SECRET-TITLE"
+    lookalike = f"http://notblocked.localhost:{port}/secret"
+    assert friday.ok("navigate", tabId=tab, url=lookalike)["title"] == "SECRET-TITLE"
+    passed("all sites: two origins and a lookalike of the blocked host load")
+
+    because = "blocked by --block-site"
+    for url in [
+        f"{blocked}/secret",
+        f"http://sub.blocked.localhost:{port}/secret",
+        f"http://BLOCKED.localhost.:{port}/secret",
+    ]:
+        friday.refused("navigate", because, url=url)
+    error = friday.refused("navigate", because, url=f"{allowed}/to-blocked")
+    assert "SECRET" not in error and "://" not in error, error
+    assert open_tabs() == before | {tab}
+    passed("a blocked host and its subdomain are refused, directly and through a redirect")
+
+    def link(name: str) -> str:
+        friday.ok("navigate", tabId=tab, url=f"{allowed}/links")
+        return ref(friday.ok("read", tabId=tab), "link", name)
+
+    friday.refused("click", because, tabId=tab, ref=link("Blocked popup"))
+    time.sleep(1)
+    assert open_tabs() == before | {tab}
+    passed("a target=_blank link to a blocked subdomain is not opened")
+
+    result = friday.ok("click", tabId=tab, ref=link("Blocked link"))
+    assert result["leftAllowedSites"] and result["blocked"], result
+    assert "url" not in result and "title" not in result, result
+    assert {"tabId": tab, "allowed": False} in friday.ok("tabs")["tabs"]
+    for tool, extra in [("read", {}), ("screenshot", {}), ("scroll", {"direction": "down"})]:
+        error = friday.refused(tool, because, tabId=tab, **extra)
+        assert "SECRET" not in error and "://" not in error, error
+    friday.refused("navigate", because, tabId=tab, url=f"{allowed}/links")
+    friday.ok("close", tabId=tab)
+    assert open_tabs() == before
+    log = audit.read_text()
+    assert "browser_click" in log and "localhost" not in log and "http" not in log, log
+    passed("on a blocked page nothing is read or revealed, only close works")
+
+    tab = friday.ok("navigate", url=f"{allowed}/embed")["tabId"]
+    # The refused click scrolls the frame to the center, where the next scroll would hit it.
+    pay = ref(friday.ok("read", tabId=tab), "button", "Pay")
+    friday.refused("click", "embedded frame", tabId=tab, ref=pay)
+    moved = friday.ok("scroll", tabId=tab, direction="down", pages=0.1)
+    assert moved["before"] > 0 and moved["after"] > moved["before"], moved
+    assert 'text "untouched"' in friday.ok("read", tabId=tab)["snapshot"]
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/embed?full")
+    friday.refused("scroll", "embedded frame", tabId=tab, direction="down")
+    assert 'text "untouched"' in friday.ok("read", tabId=tab)["snapshot"]
+    friday.ok("close", tabId=tab)
+    passed("clicks and scrolls never reach a blocked site's frame inside an allowed page")
+
+
 def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) -> None:
     """The same tools while another extension keeps putting its frames into the pages."""
     users_tab = chrome.active_tab()
@@ -1091,10 +1176,23 @@ def main() -> None:
     home, profile = base / "home", base / "profile"
     home.mkdir()
     environment = {**os.environ, "HOME": str(home)}
-    other = serve({"/secret": SECRET}, {})
+    other = serve({"/secret": SECRET, "/pay": PAY}, {})
     hits: list[str] = []
-    routes = {"/form": FORM, "/popup": POPUP, "/framed": FRAMED}
-    allowed = serve(routes, {"/redirect": f"{other}/secret"}, hits)
+    port = other.rsplit(":", 1)[1]
+    links = (
+        f'<!doctype html><title>Links</title><a href="http://blocked.localhost:{port}/secret">'
+        f'Blocked link</a> <a href="http://sub.blocked.localhost:{port}/secret" target="_blank">'
+        "Blocked popup</a>"
+    )
+    embed = EMBED.replace("PAY_URL", f"http://blocked.localhost:{port}/pay")
+    routes = {
+        "/form": FORM, "/popup": POPUP, "/framed": FRAMED, "/links": links, "/embed": embed,
+    }
+    redirects = {
+        "/redirect": f"{other}/secret",
+        "/to-blocked": f"http://blocked.localhost:{port}/secret",
+    }
+    allowed = serve(routes, redirects, hits)
 
     # Chrome looks for user-level host manifests inside a custom user data dir.
     subprocess.check_output([find_binary(), "setup", "browser"], env=environment)
@@ -1108,7 +1206,7 @@ def main() -> None:
         )
 
     audit = base / "audit.jsonl"
-    chrome = friday = None
+    chrome = friday = rules = None
     try:
         chrome = Browser(chrome_binary, profile, environment)
         friday = Friday(
@@ -1117,6 +1215,18 @@ def main() -> None:
         )
         context = {"home": home, "environment": environment, "audit": audit}
         run(chrome, friday, allowed, other, context)
+        rules_audit = base / "rules-audit.jsonl"
+        rules = Friday(
+            [
+                "--write", "--allow-screenshot", "--allow-all-sites",
+                "--block-site", "blocked.localhost",
+                # The block wins over an allowed origin.
+                "--allow-site", f"http://blocked.localhost:{port}",
+                "--audit", str(rules_audit),
+            ],
+            environment,
+        )
+        run_rules(rules, allowed, other, rules_audit)
         # A normal quit closes the host's stdin; killing the process group would kill the host too.
         chrome.call("Browser.close")
         chrome.process.wait(timeout=10)
@@ -1133,8 +1243,9 @@ def main() -> None:
         run_noisy(chrome, friday, allowed, hits)
         print("browser e2e passed")
     finally:
-        if friday:
-            friday.client.close()
+        for server in (friday, rules):
+            if server:
+                server.client.close()
         if chrome:
             chrome.close()
         shutil.rmtree(base, ignore_errors=True)

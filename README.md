@@ -54,6 +54,8 @@ friday setup remove claude
 | --- | --- |
 | `--write --allow-bundle <id>` | Allow actions on that app only (repeatable) |
 | `--allow-site <origin>` | Allow the browser tools on that exact origin (repeatable). `--write` also enables browser click and type |
+| `--allow-all-sites` | Allow the browser tools on any http or https site |
+| `--block-site <domain>` | Block that host and its subdomains in the browser tools (repeatable). Always wins |
 | `--allow-screenshot` | Allow `friday_screenshot` |
 | `--max-actions <n>` | Cap steps per call, checked before the first one (default 20). Not a session total |
 | `--dry-run` | Validate and report without acting |
@@ -72,13 +74,16 @@ friday setup browser       # native messaging manifest; prints the extension fol
 friday setup claude --write --allow-site https://example.com --allow-screenshot --force
 ```
 
-Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. `setup remove browser` removes the manifest.
+Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. After updating F.R.I.D.A.Y, reload the extension in `chrome://extensions`: an older one refuses everything once `--allow-all-sites` or `--block-site` is used. `setup remove browser` removes the manifest.
 
 The tools are `friday_browser_tabs`, `_navigate`, `_read`, `_click`, `_type`, `_scroll`, `_screenshot` and `_close`.
 
 - Friday touches only tabs it opened and tabs those open. Your other tabs are never listed or read.
 - Friday's tabs sit in a purple tab group named "Friday", one per window. The group is only a label: a tab of yours that ends up in it stays off limits.
-- Without `--allow-site` every browser tool is denied. An origin is an exact scheme, host and port, with no wildcards; `https://www.example.com` is a different site from `https://example.com`. A tab that leaves the allowed sites can only be listed (without URL or title) and closed.
+- Without `--allow-site` or `--allow-all-sites` every browser tool is denied. An origin is an exact scheme, host and port, with no wildcards; `https://www.example.com` is a different site from `https://example.com`. A tab that leaves the allowed sites can only be listed (without URL or title) and closed.
+- `--allow-all-sites` allows every http and https site, including plain http pages and sites on your local network. A malicious page can then try to steer the agent to any site where you are signed in, so block your sensitive sites: `--allow-all-sites --block-site paypal.com --block-site mybank.example`.
+- `--block-site` takes a bare host name or IP address. `paypal.com` also blocks `www.paypal.com`, on any scheme and port, but not `notpaypal.com`. An IP address matches only itself. A value Friday cannot read stops the server from starting. A tab on a blocked site can only be listed (without URL or title) and closed.
+- A block limits what Friday reads and does, not what Chrome requests: a redirect, link or form can still send a request to a blocked site, and frames from it inside an allowed page show in screenshots and can receive clicks on the frame. It matches names, so another domain or the IP address of the same server is not covered.
 - Click and type need `--write`. Navigate, scroll and close do not, and opening a URL can itself change things on a badly built site.
 - Refs from `read` are good until the next read or navigation. Password fields are never read or filled. JavaScript dialogs are dismissed, never accepted.
 - Chrome shows its "started debugging this browser" banner while tabs are in use. Cancel on it releases them.

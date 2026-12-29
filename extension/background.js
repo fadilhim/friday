@@ -1,10 +1,11 @@
 // @ts-check
 import { guardFrames, snapshotPage } from "./page.js";
+import { BLOCKED, siteDenial, siteRules } from "./sites.js";
 
 /**
  * Executes the F.R.I.D.A.Y driver's requests over chrome.debugger. Friday only touches (and only
  * attaches to) tabs it created and tabs those tabs open, and only reads or acts while the tab's
- * main frame is on one of the origins that came with the request.
+ * main frame is on a site that the rules of the request allow (see sites.js).
  *
  * Chrome detaches the debugger when another extension puts one of its own frames into the page.
  * Friday removes such frames from its tabs, attaches again, and repeats only steps that change
@@ -12,7 +13,8 @@ import { guardFrames, snapshotPage } from "./page.js";
  *
  * @typedef {{tabId?: number, url?: string, ref?: string, text?: string, submit?: boolean,
  *   direction?: "up" | "down", pages?: number}} Params
- * @typedef {{id: number, method: string, params: Params, sites: string[], deadline: number,
+ * @typedef {import("./sites.js").SiteRules} SiteRules
+ * @typedef {{id: number, method: string, params: Params, rules: SiteRules, deadline: number,
  *   acted?: boolean}} Request
  * @typedef {{frameId: string, loaderId: string, url: string}} Frame
  */
@@ -250,17 +252,22 @@ async function mainFrame(/** @type {number} */ tabId) {
   };
 }
 
-function isAllowed(/** @type {string | undefined} */ url, /** @type {string[]} */ sites) {
-  if (!url || !/^https?:/i.test(url) || !URL.canParse(url)) return false;
-  return sites.includes(new URL(url).origin);
+/**
+ * Refuses a URL on a blocked or disallowed site, saying which but never naming it.
+ *
+ * @param {string | undefined} url
+ * @param {SiteRules} rules
+ * @param {string} subject
+ */
+function requireSite(url, rules, subject) {
+  const denial = siteDenial(url, rules);
+  if (denial) throw new Refusal(`policy denies ${subject} ${denial}`);
 }
 
-/** The origin check that precedes every action and every return of page content. */
-async function allowedFrame(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
+/** The site check that precedes every action and every return of page content. */
+async function allowedFrame(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
   const frame = await mainFrame(tabId);
-  if (!isAllowed(frame.url, sites)) {
-    throw new Refusal("policy denies this tab: its site is not in --allow-site");
-  }
+  requireSite(frame.url, rules, "this tab: its site is");
   return frame;
 }
 
@@ -337,9 +344,14 @@ async function settle(/** @type {number} */ tabId) {
 }
 
 /** Where the tab is after an action. A disallowed site is reported without its URL or title. */
-async function outcome(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
+async function outcome(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
+  const left = (/** @type {string} */ url) => {
+    const denial = siteDenial(url, rules);
+    return denial && { tabId, leftAllowedSites: true, blocked: denial === BLOCKED || undefined };
+  };
   const frame = await mainFrame(tabId);
-  if (!isAllowed(frame.url, sites)) return { tabId, leftAllowedSites: true };
+  const gone = left(frame.url);
+  if (gone) return gone;
   // A navigation can destroy the context mid-read; the action has still happened.
   const title = await inPage(tabId, frame.frameId, () => document.title).catch((error) => {
     if (error instanceof Detached) throw error;
@@ -347,14 +359,15 @@ async function outcome(/** @type {number} */ tabId, /** @type {string[]} */ site
   });
   // The document can change while its title is read: check again before returning either.
   const after = await mainFrame(tabId);
-  if (!isAllowed(after.url, sites)) return { tabId, leftAllowedSites: true };
+  const goneSince = left(after.url);
+  if (goneSince) return goneSince;
   return { tabId, url: after.url, title: after.loaderId === frame.loaderId ? title : undefined };
 }
 
 /** The outcome of an action, which may have closed its own tab, as popups do. */
 async function after(/** @type {number} */ tabId, /** @type {Request} */ request) {
   if (!(await chrome.tabs.get(tabId).catch(() => undefined))) return { tabId, closed: true };
-  return reading(tabId, request, () => outcome(tabId, request.sites));
+  return reading(tabId, request, () => outcome(tabId, request.rules));
 }
 
 /** Refuses to act once the caller has given up, so a queued action cannot run late. */
@@ -376,12 +389,12 @@ async function pressEnter(/** @type {number} */ tabId) {
 
 // Tools
 
-async function listTabs(/** @type {Request} */ { sites }) {
+async function listTabs(/** @type {Request} */ { rules }) {
   const tabs = [];
   for (const tabId of [...(await owned)]) {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
     if (!tab) await release(tabId);
-    else if (!isAllowed(tab.url, sites)) tabs.push({ tabId, allowed: false });
+    else if (siteDenial(tab.url, rules)) tabs.push({ tabId, allowed: false });
     else {
       // A loading tab can still carry the previous document's title.
       const title = tab.status === "complete" ? tab.title : undefined;
@@ -392,9 +405,9 @@ async function listTabs(/** @type {Request} */ { sites }) {
 }
 
 async function navigate(/** @type {Request} */ request) {
-  const { params, sites } = request;
+  const { params, rules } = request;
   const url = params.url ?? "";
-  if (!isAllowed(url, sites)) throw new Refusal("policy denies this URL: not in --allow-site");
+  requireSite(url, rules, "this URL:");
   let tabId = params.tabId;
   const created = tabId === undefined;
   const cancelsBefore = cancels;
@@ -411,7 +424,7 @@ async function navigate(/** @type {Request} */ request) {
     if (created && cancels !== cancelsBefore) throw new Released();
     await (created
       ? attach(tabId)
-      : reading(tabId, request, () => allowedFrame(tabId, sites)));
+      : reading(tabId, request, () => allowedFrame(tabId, rules)));
     const previous = documents.get(tabId)?.documentId;
     startAction(request);
     snapshots.delete(tabId);
@@ -432,7 +445,11 @@ async function navigate(/** @type {Request} */ request) {
     if (!started && documents.get(tabId)?.documentId === previous) throw new Detached();
     const state = await after(tabId, request);
     if (!("url" in state)) {
-      throw new Refusal("policy denies the result: the page left the allowed sites");
+      throw new Refusal(
+        state.blocked
+          ? "policy denies the result: the page reached a site blocked by --block-site"
+          : "policy denies the result: the page left the allowed sites",
+      );
     }
     return { ...state, loaded };
   } catch (error) {
@@ -447,12 +464,12 @@ async function navigate(/** @type {Request} */ request) {
 
 async function read(/** @type {number} */ tabId, /** @type {Request} */ request) {
   await settle(tabId);
-  return reading(tabId, request, () => snapshot(tabId, request.sites));
+  return reading(tabId, request, () => snapshot(tabId, request.rules));
 }
 
 /** Takes a new snapshot of the main frame; its refs replace the previous ones. */
-async function snapshot(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
-  const frame = await allowedFrame(tabId, sites);
+async function snapshot(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
+  const frame = await allowedFrame(tabId, rules);
   const { executionContextId } = await cdp(tabId, "Page.createIsolatedWorld", {
     frameId: frame.frameId,
     worldName: "friday",
@@ -469,19 +486,44 @@ async function snapshot(/** @type {number} */ tabId, /** @type {string[]} */ sit
     arguments: [{ value: token }, { value: SNAPSHOT_CHARS }],
   });
   const content = await onSnapshot(tabId, result.objectId, "return this.result;");
-  const after = await allowedFrame(tabId, sites);
-  if (after.loaderId !== frame.loaderId || !isAllowed(content.url, sites)) {
+  const after = await allowedFrame(tabId, rules);
+  if (after.loaderId !== frame.loaderId || siteDenial(content.url, rules)) {
     throw new Refusal("the page changed while it was read: read it again");
   }
   snapshots.set(tabId, { token, objectId: result.objectId });
   return { tabId, ...content };
 }
 
+/**
+ * Whether input at a viewport point would go into an embedded frame, whose site is not checked.
+ * Asks Chrome, because the page's own hit test cannot see into closed shadow roots.
+ *
+ * @param {number} tabId
+ * @param {Frame} frame The main frame.
+ * @param {{x: number, y: number}} point
+ */
+async function hitsFrame(tabId, frame, { x, y }) {
+  const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
+  const hit = await cdp(tabId, "DOM.getNodeForLocation", {
+    x: Math.floor(x + view.pageX),
+    y: Math.floor(y + view.pageY),
+  });
+  if (hit.frameId !== frame.frameId) return true;
+  const { node } = await cdp(tabId, "DOM.describeNode", { backendNodeId: hit.backendNodeId });
+  return /^(iframe|frame|object|embed)$/i.test(node.nodeName);
+}
+
 async function click(/** @type {number} */ tabId, /** @type {Request} */ request) {
-  const { params, sites } = request;
-  const frame = await allowedFrame(tabId, sites);
+  const { params, rules } = request;
+  const frame = await allowedFrame(tabId, rules);
   const target = element(tabId, params.ref ?? "");
   const { x, y } = await target("point");
+  const requireNoFrame = async (/** @type {{x: number, y: number}} */ at) => {
+    if (await hitsFrame(tabId, frame, at)) {
+      throw new Refusal("the click would land in an embedded frame, which Friday does not use");
+    }
+  };
+  await requireNoFrame({ x, y });
   checkDeadline(request);
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   const documentId = documents.get(tabId)?.documentId;
@@ -489,7 +531,8 @@ async function click(/** @type {number} */ tabId, /** @type {Request} */ request
   try {
     // Hovering can change the layout, so hit test again right before pressing.
     const { newTab, ...point } = await target("point", true);
-    await allowedFrame(tabId, sites);
+    await requireNoFrame(point);
+    await allowedFrame(tabId, rules);
     children.delete(tabId);
     // Keep Command-click semantics for page handlers. Chrome's own default action would
     // raise the window on macOS even though the new tab itself stays inactive.
@@ -508,9 +551,9 @@ async function click(/** @type {number} */ tabId, /** @type {Request} */ request
     if ((await mainFrame(tabId)).loaderId === frame.loaderId) throw error;
   }
   if (url) {
-    if (!isAllowed(url, sites)) throw new Refusal("policy denies this URL: not in --allow-site");
+    requireSite(url, rules, "this URL:");
     const { windowId } = await chrome.tabs.get(tabId);
-    await allowedFrame(tabId, sites);
+    await allowedFrame(tabId, rules);
     if (!(await owned).has(tabId)) throw new Released();
     startAction(request);
     const tab = await chrome.tabs.create({ windowId, url, active: false });
@@ -522,16 +565,16 @@ async function click(/** @type {number} */ tabId, /** @type {Request} */ request
 }
 
 async function type(/** @type {number} */ tabId, /** @type {Request} */ request) {
-  const { params, sites } = request;
+  const { params, rules } = request;
   const text = params.text ?? "";
-  await allowedFrame(tabId, sites);
+  await allowedFrame(tabId, rules);
   const target = element(tabId, params.ref ?? "");
   startAction(request);
   const { select } = await target("write", text, !!params.submit);
   if (!select) {
     await target("verify", text);
     if (params.submit) {
-      await allowedFrame(tabId, sites);
+      await allowedFrame(tabId, rules);
       await target("focused");
       startAction(request);
       await pressEnter(tabId);
@@ -543,22 +586,27 @@ async function type(/** @type {number} */ tabId, /** @type {Request} */ request)
 }
 
 async function scroll(/** @type {number} */ tabId, /** @type {Request} */ request) {
-  const { params, sites } = request;
+  const { params, rules } = request;
   const position = (/** @type {Frame} */ frame) =>
     inPage(tabId, frame.frameId, () => Math.round(scrollY));
   const start = await reading(tabId, request, async () => {
-    const frame = await allowedFrame(tabId, sites);
+    const frame = await allowedFrame(tabId, rules);
     const before = await position(frame);
     const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
-    await allowedFrame(tabId, sites);
-    return { frame, before, view };
+    // The center if possible, otherwise near an edge, but never over an embedded frame.
+    for (const [left, top] of [[0.5, 0.5], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]]) {
+      const point = { x: view.clientWidth * left, y: view.clientHeight * top };
+      if (await hitsFrame(tabId, frame, point)) continue;
+      await allowedFrame(tabId, rules);
+      return { frame, before, point, height: view.clientHeight };
+    }
+    throw new Refusal("an embedded frame covers the page, and Friday does not scroll frames");
   });
-  const distance = (params.pages ?? 1) * start.view.clientHeight;
+  const distance = (params.pages ?? 1) * start.height;
   startAction(request);
   await cdp(tabId, "Input.dispatchMouseEvent", {
     type: "mouseWheel",
-    x: start.view.clientWidth / 2,
-    y: start.view.clientHeight / 2,
+    ...start.point,
     deltaX: 0,
     deltaY: params.direction === "up" ? -distance : distance,
   });
@@ -566,7 +614,7 @@ async function scroll(/** @type {number} */ tabId, /** @type {Request} */ reques
   const after = await reading(tabId, request, async () => {
     const value = await position(start.frame);
     // Checked after the read, so nothing from another document is returned.
-    if ((await allowedFrame(tabId, sites)).loaderId !== start.frame.loaderId) {
+    if ((await allowedFrame(tabId, rules)).loaderId !== start.frame.loaderId) {
       throw new Refusal("the page changed during the scroll: read it again");
     }
     return value;
@@ -577,11 +625,11 @@ async function scroll(/** @type {number} */ tabId, /** @type {Request} */ reques
 
 async function screenshot(/** @type {number} */ tabId, /** @type {Request} */ request) {
   await settle(tabId);
-  return reading(tabId, request, () => capture(tabId, request.sites));
+  return reading(tabId, request, () => capture(tabId, request.rules));
 }
 
-async function capture(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
-  const frame = await allowedFrame(tabId, sites);
+async function capture(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
+  const frame = await allowedFrame(tabId, rules);
   const { cssVisualViewport: view } = await cdp(tabId, "Page.getLayoutMetrics");
   const ratio = await inPage(tabId, frame.frameId, () => devicePixelRatio);
   const { data } = await cdp(
@@ -600,7 +648,7 @@ async function capture(/** @type {number} */ tabId, /** @type {string[]} */ site
     },
     15_000,
   );
-  if ((await allowedFrame(tabId, sites)).loaderId !== frame.loaderId) {
+  if ((await allowedFrame(tabId, rules)).loaderId !== frame.loaderId) {
     throw new Refusal("the page changed during the screenshot: try again");
   }
   if (data.length > 12_000_000) throw new Refusal("the screenshot is too large");
@@ -629,9 +677,9 @@ const queues = new Map();
 
 /** @returns {Promise<object>} */
 async function handle(/** @type {Request} */ request) {
-  const { method, params, sites } = request;
+  const { method, params, rules } = request;
   if (method === "ping") return {};
-  if (!sites.length) throw new Refusal("policy denies browser tools: no allowed sites");
+  if (!rules.allSites && !rules.sites.length) throw new Refusal("policy denies browser tools: no allowed sites");
   if (method === "tabs") return listTabs(request);
   const tabId = params.tabId;
   if (tabId === undefined) {
@@ -656,11 +704,11 @@ async function handle(/** @type {Request} */ request) {
 }
 
 /** Dialogs dismissed since the last reply, with text only from allowed sites. */
-function takeDialogs(/** @type {number} */ tabId, /** @type {string[]} */ sites) {
+function takeDialogs(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
   const seen = dialogs.get(tabId);
   dialogs.delete(tabId);
   return seen?.map(({ type, message, url }) =>
-    isAllowed(url, sites) ? { type, message, dismissed: true } : { type, dismissed: true },
+    siteDenial(url, rules) ? { type, dismissed: true } : { type, message, dismissed: true },
   );
 }
 
@@ -669,7 +717,7 @@ async function answer(/** @type {Request} */ request) {
   try {
     const result = await handle(request);
     const tabId = "tabId" in result ? /** @type {number} */ (result.tabId) : undefined;
-    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.sites);
+    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
     reply = { id: request.id, ok: true, result: { ...result, dialogs: dismissed } };
   } catch (error) {
     // Chrome's own messages can name URLs.
@@ -683,7 +731,7 @@ async function answer(/** @type {Request} */ request) {
       message += ". The action may have happened: check the page before trying again";
     }
     const { tabId } = request.params;
-    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.sites);
+    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
     if (dismissed) message += ` (dismissed ${dismissed.map((d) => d.type).join(", ")} dialog)`;
     reply = { id: request.id, ok: false, error: message };
   }
@@ -783,7 +831,7 @@ function connect() {
   port = next;
   next.onMessage.addListener(async (message) => {
     if (typeof message.id !== "number") return console.warn("F.R.I.D.A.Y:", message.error);
-    const reply = await answer(message);
+    const reply = await answer({ ...message, rules: siteRules(message) });
     if (port === next) next.postMessage(reply);
   });
   next.onDisconnect.addListener(() => {

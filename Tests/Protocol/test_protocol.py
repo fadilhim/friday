@@ -495,6 +495,32 @@ class BrowserTests(unittest.TestCase):
         for leak in ("hello", "ab-1", "example", "stale"):
             self.assertNotIn(leak, log)
 
+    def test_all_sites_and_blocks_travel_where_an_old_extension_cannot_misread_them(self) -> None:
+        home = short_home(self)
+        host = FakeHost(home, {"tabs": {"ok": True, "result": {"tabs": []}}})
+        for flags, rules in [
+            (["--allow-all-sites"], {"allSites": True, "sites": [], "blocked": []}),
+            (
+                ["--allow-site", SITE, "--block-site", "PayPal.com."],
+                {"allSites": False, "sites": [SITE], "blocked": ["paypal.com"]},
+            ),
+        ]:
+            self.call(self.client(home, *flags), "tabs")
+            self.assertEqual(host.requests[-1]["rules"], rules)
+            # An extension without `rules` sees no allowed site.
+            self.assertEqual(host.requests[-1]["sites"], [])
+
+        blocks_only = self.client(home, "--block-site", "paypal.com")
+        result = self.call(blocks_only, "tabs")["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("--allow-all-sites", result["content"][0]["text"])
+        self.assertEqual(len(host.requests), 2)
+
+        broken = MCPClient(["--allow-all-sites", "--block-site", "https://paypal.com"])
+        code, stdout, _ = broken.close()
+        self.assertEqual(code, 2)
+        self.assertIn(b"--block-site requires a bare host name", stdout)
+
     def test_native_host_relays_between_the_socket_and_chrome(self) -> None:
         home = short_home(self)
         host = subprocess.Popen(
@@ -811,6 +837,20 @@ sys.exit(2)
             ["mcp", "--write", "--allow-site", SITE],
         )
         self.assertNotEqual(self.run_setup("t3", "--allow-site", "*.example.com").returncode, 0)
+
+    def test_all_sites_and_block_flags_are_passed_to_clients(self) -> None:
+        flags = ["--write", "--allow-all-sites", "--block-site", "paypal.com"]
+        for target in ("claude", "codex", "cursor"):
+            self.run_setup(target, *flags, "--force", check=True)
+            if target == "cursor":
+                config = json.loads((self.home / ".cursor/mcp.json").read_text())
+                args = config["mcpServers"]["friday"]["args"]
+            else:
+                args = self.stub_state_data()["friday"]["args"]
+            self.assertEqual(args, ["mcp", *flags], target)
+        payload = json.loads(self.run_setup("t3", *flags, check=True).stdout)
+        self.assertEqual(payload["server"]["args"], ["mcp", *flags])
+        self.assertNotEqual(self.run_setup("t3", "--block-site", "a.com/x").returncode, 0)
 
     def test_policy_requires_bundle_for_write(self) -> None:
         result = self.run_setup("t3", "--write")

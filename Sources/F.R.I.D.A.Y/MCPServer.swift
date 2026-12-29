@@ -5,8 +5,9 @@ import FridayCore
 /// Runs the Foundation-only MCP stdio server.
 ///
 /// `arguments` are the policy arguments that follow the `mcp` verb
-/// (`--allow-bundle`, `--allow-site`, `--write`, `--read-only`, `--allow-screenshot`,
-/// `--dry-run`, `--max-actions`, `--audit`). The default is read-only.
+/// (`--allow-bundle`, `--allow-site`, `--allow-all-sites`, `--block-site`, `--write`,
+/// `--read-only`, `--allow-screenshot`, `--dry-run`, `--max-actions`, `--audit`). The default is
+/// read-only.
 /// stdout carries JSON-RPC messages only; diagnostics never go to stdout.
 func runMCP(_ arguments: [String]) throws {
   var policyArguments = arguments

@@ -23,16 +23,20 @@ let usage = """
     {"op":"scroll","direction":"down","pages":1,"label":"optional scroll area"}
 
   Policy options (CLI commands are unrestricted unless one is passed):
-    --read-only, --write, --allow-bundle <id>, --allow-site <origin>, --allow-screenshot,
-    --dry-run, --max-actions <n>, --audit <path>
+    --read-only, --write, --allow-bundle <id>, --allow-site <origin>, --allow-all-sites,
+    --block-site <domain>, --allow-screenshot, --dry-run, --max-actions <n>, --audit <path>
 
   Targeting is always pid + exact window title. Every action re-resolves exactly one
   role+label inside that window; missing, changed or duplicate targets fail closed.
   No screenshots are taken unless the screenshot command runs.
   """
 
-private let policySwitches: Set = ["--write", "--read-only", "--allow-screenshot", "--dry-run"]
-private let policyValues: Set = ["--allow-bundle", "--allow-site", "--max-actions", "--audit"]
+private let policySwitches: Set = [
+  "--write", "--read-only", "--allow-all-sites", "--allow-screenshot", "--dry-run",
+]
+private let policyValues: Set = [
+  "--allow-bundle", "--allow-site", "--block-site", "--max-actions", "--audit",
+]
 
 /// Command options split into command arguments and execution-policy flags.
 struct Options {

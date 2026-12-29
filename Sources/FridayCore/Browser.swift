@@ -101,9 +101,10 @@ package func unixSocket(
 }
 
 /// Sends one request to the extension through the native host and returns its result.
-/// Never retries: after a timeout the action may or may not have happened.
+/// Never retries: after a timeout the action may or may not have happened. The policy's site rules
+/// travel with the request; without a policy the extension allows no site.
 package func browserCall(
-  _ method: String, params: [String: Any] = [:], sites: Set<String> = [],
+  _ method: String, params: [String: Any] = [:], policy: ExecutionPolicy? = nil,
   timeout: TimeInterval = browserTimeout
 ) throws -> [String: Any] {
   let descriptor: Int32
@@ -118,10 +119,21 @@ package func browserCall(
 
   let deadline = Date().addingTimeInterval(timeout)
   let id = Int.random(in: 1...Int(Int32.max))
-  let request: [String: Any] = [
-    "id": id, "method": method, "params": params, "sites": sites.sorted(),
+  let sites = policy?.allowedSites.sorted() ?? []
+  var request: [String: Any] = [
+    "id": id, "method": method, "params": params, "sites": sites,
     "deadline": Int(deadline.timeIntervalSince1970 * 1000),
   ]
+  // An extension from before `rules` reads only `sites`. Leaving that empty makes it deny
+  // everything instead of ignoring a block.
+  if let policy, policy.allowsAllSites || !policy.blockedSites.isEmpty {
+    request["sites"] = [String]()
+    request["rules"] =
+      [
+        "allSites": policy.allowsAllSites, "sites": sites,
+        "blocked": policy.blockedSites.sorted(),
+      ] as [String: Any]
+  }
   try writeFrame(
     descriptor, try JSONSerialization.data(withJSONObject: request), limit: browserRequestLimit)
 
@@ -184,8 +196,9 @@ package func executeBrowser(_ request: BrowserRequest, policy: ExecutionPolicy) 
   let op = "browser_\(request.op.rawValue)"
   try audit?.append(AuditEvent(event: .request, op: op))
   do {
-    guard !policy.allowedSites.isEmpty else {
-      throw CLIError("policy denies browser tools (pass --allow-site <origin>)")
+    guard !policy.allowedSites.isEmpty || policy.allowsAllSites else {
+      throw CLIError(
+        "policy denies browser tools (pass --allow-site <origin> or --allow-all-sites)")
     }
     let acts: Bool
     switch request.op {
@@ -216,7 +229,7 @@ package func executeBrowser(_ request: BrowserRequest, policy: ExecutionPolicy) 
     let result =
       dryRun
       ? ["dryRun": true, "op": op]
-      : try browserCall(request.op.rawValue, params: request.params, sites: policy.allowedSites)
+      : try browserCall(request.op.rawValue, params: request.params, policy: policy)
     let data = try JSONSerialization.data(
       withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
     try audit?.append(AuditEvent(event: .result, op: op, dryRun: dryRun ? true : nil))
