@@ -97,7 +97,7 @@ How it works: the extension starts the same executable as its native messaging h
 - Screenshots use `CGWindowListCreateImage`, which Apple has deprecated.
 - Browser: Google Chrome and one profile at a time. Iframe content is not read or clickable, though screenshots show it. No file uploads, and downloads a click starts are not controlled.
 - Browser: when another extension inserts its frame just as Friday clicks or types, the call reports that the action may have happened and is not repeated. An extension that does so on every focus or mouse press makes `type` report this each time, and `submit` or the click may not go through. Turn that extension off for the site. A page dialog that opens in the moment Friday is detached is not dismissed or reported by Friday.
-- Browser: a click on a `target=_blank` link is sent as Command-click, so it opens in the background. Anything else that opens a tab or window (`window.open` from a script, a form with a target, a named link target) can bring it to the front. Friday still adopts it.
+- Browser: Friday sends a Command-click on `target=_blank` links, then opens the allowed URL in an inactive tab unless the page cancels the click. Chrome can still come forward if a page stops the click before Friday's listener sees it (for example with `stopImmediatePropagation()`), calls `window.open`, submits a targeted form or opens a named link target. Friday still adopts those tabs.
 
 ## Development
 

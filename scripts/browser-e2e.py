@@ -48,6 +48,7 @@ FORM = """<!doctype html><title>Form</title>
   <button>Send</button>
 </form>
 <button id=greet>Greet</button> <button disabled>Disabled</button>
+<button onmouseenter="location.hash='hover'">Moves on hover</button>
 <div style="position:relative"><button>Covered</button>
   <div style="position:absolute;inset:0;background:white"></div></div>
 <button onclick="out('confirm=' + confirm('Sure?'))">Ask</button>
@@ -55,8 +56,12 @@ FORM = """<!doctype html><title>Form</title>
 <a href="/popup?noise=start">Noisy link</a>
 <a href="/popup?noise=start&p=1" target="_blank">Noisy popup</a>
 <p id=tally>clicks=0</p>
-<a href="/popup?quiet" target="_blank" rel="noopener noreferrer"
-  onclick="event.stopPropagation()">Quiet popup</a>
+<a href="/popup?quiet" target="_blank" rel="noopener noreferrer" onmousedown="tally.click()"
+  onclick="event.stopPropagation(); out('link trusted=' + event.isTrusted)">Quiet popup</a>
+<a href="/popup?cancel" target="_blank" onclick="event.preventDefault()">Canceled popup</a>
+<span id=wrap><a href="/popup?capture" target="_blank">Capture popup</a></span>
+<a href="http://127.0.0.1:9/denied" target="_blank" onclick="out('link ran')">Denied popup</a>
+<a href="/popup" target="_blank" onclick="event.preventDefault(); location.href='/popup?router'">Router</a>
 <!-- Fields that hand focus to a password field, later or at once. -->
 <input id=trap type=password aria-label="Trap">
 <input aria-label="Slippery input" onfocus="setTimeout(() => trap.focus())">
@@ -72,6 +77,7 @@ FORM = """<!doctype html><title>Form</title>
 <div style="height:3000px"></div><p>Bottom marker</p>
 <script>
   const out = (text) => (document.getElementById("status").textContent = text);
+  wrap.addEventListener("click", e => e.stopPropagation(), true);
   const report = () => [email.value, note.value, rich.innerText.trim(), plan.value].join("|");
   let clicks = 0;
   greet.addEventListener("click", () => (tally.textContent = "clicks=" + ++clicks));
@@ -205,6 +211,8 @@ class Browser:
                 "--no-default-browser-check",
                 "--disable-background-networking",
                 "--disable-component-update",
+                # Keep the BFCache restore check independent of host memory pressure.
+                "--disable-features=BFCachePerformanceManagerPolicy",
                 "--window-size=1000,700",
                 # As on a Retina Mac.
                 "--force-device-scale-factor=2",
@@ -267,6 +275,18 @@ class Browser:
         self.call("Target.detachFromTarget", {"sessionId": session})
         assert "exceptionDetails" not in reply, reply
         return reply["result"].get("value")
+
+    def intercept_mouse(self, event: str, body: str) -> None:
+        """Replace only the next matching dispatch, to force a race around a click."""
+        self.in_extension(f"""(() => {{
+          const send = chrome.debugger.sendCommand;
+          chrome.debugger.sendCommand = async (target, method, params) => {{
+            if (params?.type !== '{event}') return send(target, method, params);
+            chrome.debugger.sendCommand = send;
+            {body}
+          }};
+          return true;
+        }})()""")
 
     def active_tab(self) -> int:
         return self.in_extension("chrome.tabs.query({active: true}).then((tabs) => tabs[0].id)")
@@ -425,6 +445,8 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     assert status() == "shadow clicked"
     friday.refused("click", "disabled", tabId=tab, ref=fresh("button", "Disabled"))
     friday.refused("click", "covered", tabId=tab, ref=fresh("button", "Covered"))
+    hover = friday.refused("click", "stale ref", tabId=tab, ref=fresh("button", "Moves on hover"))
+    assert "may have happened" not in hover, hover
     passed("empty text clears, shadow click works, disabled and covered controls are refused")
 
     result = friday.ok("click", tabId=tab, ref=fresh("button", "Ask"))
@@ -561,19 +583,40 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     def owned() -> set[int]:
         return {t["tabId"] for t in friday.ok("tabs")["tabs"]}
 
-    for name, path in [("Open popup", "/popup"), ("Quiet popup", "/popup?quiet")]:
+    # A native Command-click keeps the tab inactive but raises Chrome's window on macOS.
+    chrome.in_extension(
+        "globalThis.nativePopups = []; chrome.webNavigation.onCreatedNavigationTarget"
+        f".addListener(e => {{ if (e.sourceTabId === {tab}) nativePopups.push(e.tabId); }}); true"
+    )
+    canceled = friday.ok("click", tabId=tab, ref=fresh("link", "Canceled popup"))
+    assert "openedTabId" not in canceled and owned() == {tab}, canceled
+    denied = friday.refused("click", "policy denies", tabId=tab, ref=fresh("link", "Denied popup"))
+    assert "link ran" in friday.ok("read", tabId=tab)["snapshot"] and "may have happened" in denied, denied
+    for name, path in [("Open popup", "/popup"), ("Quiet popup", "/popup?quiet"),
+                       ("Capture popup", "/popup?capture")]:
         popup = friday.ok("click", tabId=tab, ref=fresh("link", name))["openedTabId"]
         time.sleep(1)
         assert owned() == {tab, popup} and attaches().count(popup) == 1, (owned(), attaches())
         assert chrome.active_tab() == users_tab, f"{name} was activated"
+        assert not chrome.in_extension("nativePopups"), "native link navigation raises Chrome"
         page = friday.ok("read", tabId=popup)
         assert page["url"] == f"{allowed}{path}"
         if "quiet" in path:
+            assert "link trusted=true" in friday.ok("read", tabId=tab)["snapshot"]
             closed = friday.ok("click", tabId=popup, ref=ref(page, "button", "Close me"))
             assert closed["clicked"] and closed["closed"], closed
         else:
             friday.ok("close", tabId=popup)
-    passed("target=_blank links, even with stopPropagation and noreferrer, open in the background")
+    # Let the page's own navigation commit before Friday inspects the click result.
+    chrome.intercept_mouse("mouseReleased", """
+        const result = await send(target, method, params);
+        await new Promise(done => setTimeout(done, 300));
+        return result;
+    """)
+    routed = friday.ok("click", tabId=tab, ref=fresh("link", "Router"))
+    assert routed["url"] == f"{allowed}/popup?router" and owned() == {tab}, routed
+    friday.ok("navigate", tabId=tab, url=f"{allowed}/form")
+    passed("target=_blank links honor cancellation and stay in the background across both event phases")
 
     # A user's page opens windows of its own, and a tab claims a Friday tab as its opener.
     target = chrome.call("Target.createTarget", {"url": f"{allowed}/popup", "background": True})
@@ -1008,23 +1051,31 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     assert frames_are_left(page_session(url)), "frames are still removed after the cancel"
     passed("a cancel that races a frame detach releases the tab, stops the guard, no re-attach")
 
+    # Cancel with link interception armed, then Command-click as the user, not Friday.
+    url = f"{allowed}/form?noise=none&before-press"
+    tab = friday.ok("navigate", url=url)["tabId"]
+    session = page_session(url)
+    chrome.intercept_mouse("mousePressed", """
+        globalThis.press = params;
+        chrome.debugger.onDetach.dispatch(target, 'canceled_by_user');
+        throw new Error('debugger is not attached');
+    """)
+    friday.refused("click", "may have happened", tabId=tab, ref=fresh(tab, "link", "Open popup"))
+    press = chrome.in_extension("press")
+    evaluate(session, "addEventListener('click', e => window.userClick = e, true)")
+    chrome.call("Input.dispatchMouseEvent", press, session)
+    chrome.call("Input.dispatchMouseEvent", {**press, "type": "mouseReleased", "buttons": 0}, session)
+    assert evaluate(session, "userClick.isTrusted && !userClick.defaultPrevented"), "user click blocked"
+    assert not friday.ok("tabs")["tabs"]
+
     url = f"{allowed}/form?noise=none&late-cancel"
     tab = friday.ok("navigate", url=url)["tabId"]
     button = fresh(tab, "button", "Greet")
-    chrome.in_extension(
-        """(() => {
-          const real = chrome.debugger.sendCommand;
-          chrome.debugger.sendCommand = async (target, method, params) => {
-            const result = await real(target, method, params);
-            if (params?.type === "mouseReleased") {
-              chrome.debugger.sendCommand = real;
-              chrome.debugger.onDetach.dispatch(target, "canceled_by_user");
-            }
-            return result;
-          };
-          return true;
-        })()"""
-    )
+    chrome.intercept_mouse("mouseReleased", """
+        const result = await send(target, method, params);
+        chrome.debugger.onDetach.dispatch(target, 'canceled_by_user');
+        return result;
+    """)
     error = friday.refused("click", "no longer owns", tabId=tab, ref=button)
     assert "may have happened" in error, error
     assert evaluate(page_session(url), "document.getElementById('tally').textContent") == "clicks=1"

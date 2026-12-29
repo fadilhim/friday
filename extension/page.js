@@ -218,18 +218,55 @@ export function snapshotPage(token, maxChars) {
 
   const href = location.href;
 
-  /** Whether clicking `hit` follows a link that opens a new tab. */
-  const opensTab = (/** @type {Element | null} */ hit) => {
+  /** The target=_blank link at the hit point, including links in open shadow roots. */
+  const blankLink = (/** @type {Element | null} */ hit) => {
     let node = hit;
     while (node && !(node instanceof HTMLAnchorElement && node.href)) node = parentOf(node);
-    if (!(node instanceof HTMLAnchorElement)) return false;
+    if (!(node instanceof HTMLAnchorElement)) return;
     const target = node.target || document.querySelector("base[target]")?.getAttribute("target");
-    return (
+    if (
       target?.toLowerCase() === "_blank" &&
       /^https?:$/.test(node.protocol) &&
       !node.hasAttribute("download")
-    );
+    ) {
+      return node;
+    }
   };
+
+  /** Leave the trusted click to the page, replacing only Chrome's default navigation. */
+  const interceptLink = (/** @type {HTMLAnchorElement} */ link) => {
+    /** @type {string | undefined} */
+    let url;
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const stop = () => listeners.abort();
+    window.addEventListener("friday:cancel-click", stop, { capture: true, signal });
+    window.addEventListener("pagehide", stop, { capture: true, signal });
+    const capture = (/** @type {MouseEvent} */ event) => {
+      if (!event.isTrusted || !event.metaKey || !event.composedPath().includes(link)) return;
+      window.removeEventListener("click", capture, true);
+      // Follow both phases to the last node reached, after the page's own handlers there.
+      const finish = (/** @type {Event} */ e) => {
+        if (e !== event || (!e.cancelBubble && e.currentTarget !== window)) return;
+        stop();
+        if (e.defaultPrevented || !e.cancelable) return;
+        e.preventDefault();
+        url = link.href;
+      };
+      if (event.cancelBubble) return finish(event);
+      for (const node of event.composedPath()) {
+        node.addEventListener("click", finish, { signal, capture: true });
+        node.addEventListener("click", finish, { signal });
+      }
+    };
+    window.addEventListener("click", capture, { capture: true, signal });
+    return () => {
+      stop();
+      return url;
+    };
+  };
+  /** @type {ReturnType<typeof interceptLink> | undefined} */
+  let finishLink;
 
   /** The live element behind ref number `index`, or why it cannot be used. */
   const resolve = (/** @type {number} */ index) => {
@@ -271,7 +308,7 @@ export function snapshotPage(token, maxChars) {
      * The click point of a ref, only if a hit test there lands on the element. `newTab` says the
      * click would follow a target=_blank link.
      */
-    point(/** @type {number} */ index) {
+    point(/** @type {number} */ index, intercept = false) {
       const { el, error } = resolve(index);
       if (!el) return { error };
       const rect = el.getClientRects()[0];
@@ -290,7 +327,13 @@ export function snapshotPage(token, maxChars) {
       if (!contains(el, hit) && !viaLabel) {
         return { error: "the element is covered by another element or off screen" };
       }
-      return { x, y, newTab: opensTab(hit) };
+      const link = blankLink(hit);
+      if (intercept && link) finishLink = interceptLink(link);
+      return { x, y, newTab: !!link };
+    },
+
+    finishLink() {
+      return finishLink?.();
     },
 
     /**
@@ -366,13 +409,16 @@ export function snapshotPage(token, maxChars) {
  * closed shadow roots, now and as they are added: Chrome refuses to debug a page that has one.
  * Returns nothing. Serialized with toString(), like snapshotPage.
  *
- * @param {boolean} stop Stop watching, because Friday no longer uses the tab.
+ * @param {"watch" | "stop" | "cancelClick"} action
  */
-export function guardFrames(stop) {
+export function guardFrames(action) {
+  // Signal the debugger's isolated world even when Cancel has already detached it.
+  if (action !== "watch" && window === top) window.dispatchEvent(new Event("friday:cancel-click"));
+  if (action === "cancelClick") return;
   const world = /** @type {{fridayFrames?: {watch: () => void, stop: () => void}}} */ (
     /** @type {unknown} */ (globalThis)
   );
-  if (!world.fridayFrames && !stop) {
+  if (!world.fridayFrames && action === "watch") {
     const ours = chrome.runtime.getURL("");
     // Bounds a fight with an extension that puts its frame back every time.
     let removals = 0;
@@ -426,6 +472,6 @@ export function guardFrames(stop) {
       },
     };
   }
-  if (stop) world.fridayFrames?.stop();
+  if (action === "stop") world.fridayFrames?.stop();
   else world.fridayFrames?.watch();
 }

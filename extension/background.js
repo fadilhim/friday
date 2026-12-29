@@ -161,12 +161,14 @@ function cdp(tabId, method, params, timeoutMs = 10_000) {
 }
 
 /**
- * Removes other extensions' frames and keeps removing them, or stops doing so. Only for tabs
- * Friday owns, or owned until now.
+ * Runs the guard in the extension world, even when the debugger has been detached.
+ * Only for tabs Friday owns, or owned until now.
+ * @param {chrome.scripting.InjectionTarget} target
+ * @param {"watch" | "stop" | "cancelClick"} action
  */
-function removeFrames(/** @type {chrome.scripting.InjectionTarget} */ target, stop = false) {
+function runGuard(target, action = "watch") {
   const injected = chrome.scripting
-    .executeScript({ target, func: guardFrames, args: [stop], injectImmediately: true })
+    .executeScript({ target, func: guardFrames, args: [action], injectImmediately: true })
     // Blank and error pages cannot be scripted, and have nothing to remove.
     .catch(() => {});
   // A page blocked on a dialog never runs it.
@@ -183,7 +185,7 @@ async function startSession(/** @type {number} */ tabId) {
   };
   for (let tries = 1; ; tries++) {
     await mustOwn();
-    await removeFrames({ tabId, allFrames: true });
+    await runGuard({ tabId, allFrames: true });
     // Checked again right before attaching: a cancel may have released the tab meanwhile.
     await mustOwn();
     try {
@@ -477,20 +479,43 @@ async function snapshot(/** @type {number} */ tabId, /** @type {string[]} */ sit
 
 async function click(/** @type {number} */ tabId, /** @type {Request} */ request) {
   const { params, sites } = request;
-  await allowedFrame(tabId, sites);
+  const frame = await allowedFrame(tabId, sites);
   const target = element(tabId, params.ref ?? "");
   const { x, y } = await target("point");
-  startAction(request);
+  checkDeadline(request);
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-  // Hovering can change the layout, so hit test again right before pressing.
-  const { newTab, ...point } = await target("point");
-  await allowedFrame(tabId, sites);
-  startAction(request);
-  children.delete(tabId);
-  // A Command-click (DevTools modifier 4) opens a target=_blank link in a background tab.
-  const mouse = { ...point, button: "left", clickCount: 1, modifiers: newTab ? 4 : 0 };
-  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...mouse, buttons: 1 });
-  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...mouse });
+  const documentId = documents.get(tabId)?.documentId;
+  let url;
+  try {
+    // Hovering can change the layout, so hit test again right before pressing.
+    const { newTab, ...point } = await target("point", true);
+    await allowedFrame(tabId, sites);
+    children.delete(tabId);
+    // Keep Command-click semantics for page handlers. Chrome's own default action would
+    // raise the window on macOS even though the new tab itself stays inactive.
+    const mouse = { ...point, button: "left", clickCount: 1, modifiers: newTab ? 4 : 0 };
+    startAction(request);
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...mouse, buttons: 1 });
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...mouse });
+    if (newTab) url = await target("finishLink");
+  } catch (error) {
+    // The debugger may be gone. Disarm only in the document we clicked, if still there.
+    await runGuard(documentId ? { tabId, documentIds: [documentId] } : { tabId }, "cancelClick");
+    // A handler can cancel the link and navigate before finishLink runs. A detach or
+    // Cancel invalidates the snapshot too, but also removes it from the map.
+    const stale = error instanceof Refusal && error.message === STALE;
+    if (!request.acted || !stale || !snapshots.has(tabId)) throw error;
+    if ((await mainFrame(tabId)).loaderId === frame.loaderId) throw error;
+  }
+  if (url) {
+    if (!isAllowed(url, sites)) throw new Refusal("policy denies this URL: not in --allow-site");
+    const { windowId } = await chrome.tabs.get(tabId);
+    await allowedFrame(tabId, sites);
+    if (!(await owned).has(tabId)) throw new Released();
+    startAction(request);
+    const tab = await chrome.tabs.create({ windowId, url, active: false });
+    await adoptChild(tabId, /** @type {number} */ (tab.id));
+  }
   await settle(tabId);
   const state = await after(tabId, request);
   return { clicked: true, openedTabId: children.get(tabId), ...state };
@@ -654,7 +679,7 @@ async function answer(/** @type {Request} */ request) {
         : `browser operation failed: ${String(error).replace(/[a-z-]+:\/\/[^\s"']*/gi, "<url>")}`;
     // A lost session also takes the snapshot with it, which then reads as stale.
     const lost = error instanceof Detached || error instanceof Released || message === STALE;
-    if (request.acted && lost) {
+    if (request.acted && (request.method === "click" || lost)) {
       message += ". The action may have happened: check the page before trying again";
     }
     const { tabId } = request.params;
@@ -702,7 +727,7 @@ async function releaseAll() {
   for (const tabId of [...(await owned)]) {
     void release(tabId).then(async () => {
       await chrome.debugger.detach({ tabId }).catch(() => {});
-      await removeFrames({ tabId, allFrames: true }, true);
+      await runGuard({ tabId, allFrames: true }, "stop");
     });
   }
 }
@@ -712,7 +737,7 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, documentId
   if (frameId === 0 && /^https?:/.test(url)) documents.set(tabId, { documentId, loaded: false });
   // As early as possible on each new document. A main frame restored from the back/forward cache
   // brings its subframes back without events of their own.
-  void removeFrames(frameId === 0 ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] });
+  void runGuard(frameId === 0 ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] });
 });
 
 chrome.webNavigation.onCompleted.addListener(({ tabId, frameId, documentId }) => {
@@ -727,13 +752,17 @@ const children = new Map();
  * Chrome names the real opener here, unlike tabs.Tab.openerTabId. Registered at top level, so it
  * wakes a stopped service worker, and ownership is loaded from session storage before deciding.
  */
-chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId, tabId }) => {
+chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) =>
+  adoptChild(sourceTabId, tabId),
+);
+
+async function adoptChild(/** @type {number} */ sourceTabId, /** @type {number} */ tabId) {
   if (!(await owned).has(sourceTabId)) return;
   await adopt(tabId);
   children.set(sourceTabId, tabId);
-  // Attaching now means its dialogs are dismissed.
-  await attach(tabId);
-});
+  // Dismiss its dialogs without making the opener wait for the new session.
+  void attach(tabId).catch(() => {});
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => void release(tabId));
 
