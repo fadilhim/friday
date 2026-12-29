@@ -7,10 +7,10 @@ import FridayCore
 private let fridaySkillMarkdown = #"""
   ---
   name: friday
-  description: Drive one macOS app window through the F.R.I.D.A.Y CLI or its MCP server (apps, inspect, act, batch, scroll, screenshot, setup), or background tabs in the user's Chrome through its browser tools. Use when a task asks to click, type, scroll or read controls in a specific macOS app window or on an allowed website, or to test this driver against a disposable fixture.
+  description: Drive one macOS app window through the friday CLI or its MCP server (apps, inspect, act, batch, scroll, screenshot, setup), or background tabs in the user's Chrome through its browser tools. Use when a task asks to click, type, scroll or read controls in a specific macOS app window or on an allowed website, or to test this driver against a disposable fixture.
   ---
 
-  # F.R.I.D.A.Y
+  # friday
 
   Window-scoped macOS accessibility driver. One SwiftPM executable, no daemon, no model.
 
@@ -18,7 +18,7 @@ private let fridaySkillMarkdown = #"""
 
   ```sh
   swift build -c release
-  .build/release/F.R.I.D.A.Y --help
+  .build/release/friday --help
   ```
 
   ## Workflow
@@ -29,7 +29,7 @@ private let fridaySkillMarkdown = #"""
   4. Re-inspect and confirm state through the app or a test fixture. A zero exit code only means the accessibility action was accepted, not that the app did what you wanted.
 
   ```sh
-  F.R.I.D.A.Y batch --pid 123 --window "Local signup fixture" --steps '[
+  friday batch --pid 123 --window "Local signup fixture" --steps '[
     {"op":"set","role":"textfield","label":"Email","value":"case@example.invalid"},
     {"op":"press","role":"checkbox","label":"Subscribe to offers"},
     {"op":"press","role":"button","label":"Continue"},
@@ -62,15 +62,15 @@ private let fridaySkillMarkdown = #"""
   Other commands:
 
   ```sh
-  F.R.I.D.A.Y scroll --pid 123 --window "Exact title" --direction down --pages 2
-  F.R.I.D.A.Y screenshot --pid 123 --window "Exact title" --out /tmp/window.png
+  friday scroll --pid 123 --window "Exact title" --direction down --pages 2
+  friday screenshot --pid 123 --window "Exact title" --out /tmp/window.png
   ```
 
   `scroll` reports the scrollbar before/after and exits nonzero when nothing moved. `screenshot` captures only the named window with CoreGraphics; there is no full-screen option and no screenshot is taken unless this command runs.
 
   ## MCP server
 
-  `F.R.I.D.A.Y mcp` speaks newline-delimited JSON-RPC over stdio (MCP). stdout carries protocol messages only. It exposes:
+  `friday mcp` speaks newline-delimited JSON-RPC over stdio (MCP). stdout carries protocol messages only. It exposes:
 
   - `friday_apps`: list processes with accessibility windows.
   - `friday_inspect`: accessibility tree for one exact window.
@@ -82,8 +82,8 @@ private let fridaySkillMarkdown = #"""
   Server policy is read-only by default. Pass explicit opt-ins after `mcp`:
 
   ```sh
-  F.R.I.D.A.Y mcp --allow-bundle com.example.fixture --write --max-actions 20 --audit /tmp/friday-audit.jsonl
-  F.R.I.D.A.Y mcp --allow-screenshot
+  friday mcp --allow-bundle com.example.fixture --write --max-actions 20 --audit /tmp/friday-audit.jsonl
+  friday mcp --allow-screenshot
   ```
 
   All tools are listed regardless of policy; a disallowed call returns an error result. `--write` requires at least one `--allow-bundle <bundle id>`, `--allow-site <origin>` or `--allow-all-sites`; the browser flags never allow app writes; `--read-only` is the default; `--allow-screenshot` enables capture; `--dry-run` reports actions without applying them; `--max-actions N` caps each call, not the session (default 20), and is checked before any step runs; `--audit <path>` records operation, pid, outcome and error category, never window titles, labels, values or paths.
@@ -93,8 +93,8 @@ private let fridaySkillMarkdown = #"""
   MCP only. They drive background tabs in the user's own Chrome through the F.R.I.D.A.Y extension, on the origins passed as `--allow-site <origin>` (exact scheme, host and port; repeatable), or on any http or https site with `--allow-all-sites`. `--block-site <domain>` (repeatable) blocks that host and its subdomains and always wins. With neither allow flag every browser tool is denied.
 
   ```sh
-  F.R.I.D.A.Y mcp --allow-site http://localhost:3000 --write --allow-screenshot
-  F.R.I.D.A.Y mcp --allow-all-sites --block-site paypal.com --block-site mybank.example
+  friday mcp --allow-site http://localhost:3000 --write --allow-screenshot
+  friday mcp --allow-all-sites --block-site paypal.com --block-site mybank.example
   ```
 
   1. `friday_browser_navigate {url}` opens an inactive tab and returns its `tabId`. Pass `tabId` to reuse it.
@@ -119,14 +119,14 @@ private let fridaySkillMarkdown = #"""
   Setup only edits local client configuration; it never copies the binary or modifies the checkout.
 
   ```sh
-  F.R.I.D.A.Y setup claude [--dry-run] [policy options]
-  F.R.I.D.A.Y setup codex  [--dry-run] [policy options]
-  F.R.I.D.A.Y setup cursor [--dry-run] [policy options]
-  F.R.I.D.A.Y setup t3     [policy options]        # prints a t3_mcp_server_update payload
-  F.R.I.D.A.Y setup skill  [--claude] [--dry-run]
-  F.R.I.D.A.Y setup browser [--dry-run] [--force]   # Chrome native messaging manifest
-  F.R.I.D.A.Y setup remove <claude|codex|cursor|skill|browser> [--claude] [--dry-run]
-  F.R.I.D.A.Y setup doctor
+  friday setup claude [--dry-run] [policy options]
+  friday setup codex  [--dry-run] [policy options]
+  friday setup cursor [--dry-run] [policy options]
+  friday setup t3     [policy options]        # prints a t3_mcp_server_update payload
+  friday setup skill  [--claude] [--dry-run]
+  friday setup browser [--dry-run] [--force]   # Chrome native messaging manifest
+  friday setup remove <claude|codex|cursor|skill|browser> [--claude] [--dry-run]
+  friday setup doctor
   ```
 
   Registrations use the binary's stable absolute path, are idempotent, preserve unrelated config, refuse conflicting entries unless `--force` is passed, and keep the read-only default unless policy opt-ins are supplied. `browser` prints the extension folder to load at `chrome://extensions` (Developer mode, Load unpacked). `doctor` reports Accessibility and Screen Recording permission status without prompting, and whether the browser manifest is installed and the extension reachable.
@@ -152,17 +152,17 @@ private let fridaySkillMarkdown = #"""
   """#
 
 private let setupUsage = """
-  F.R.I.D.A.Y setup — register the MCP server and skill in local clients
+  friday setup — register the MCP server and skill in local clients
 
   Usage:
-    F.R.I.D.A.Y setup claude [options]
-    F.R.I.D.A.Y setup codex  [options]
-    F.R.I.D.A.Y setup cursor [options]
-    F.R.I.D.A.Y setup t3     [policy options]
-    F.R.I.D.A.Y setup skill  [--claude] [--dry-run] [--force]
-    F.R.I.D.A.Y setup browser [--dry-run] [--force]
-    F.R.I.D.A.Y setup remove <claude|codex|cursor|skill|browser> [--claude] [--dry-run]
-    F.R.I.D.A.Y setup doctor
+    friday setup claude [options]
+    friday setup codex  [options]
+    friday setup cursor [options]
+    friday setup t3     [policy options]
+    friday setup skill  [--claude] [--dry-run] [--force]
+    friday setup browser [--dry-run] [--force]
+    friday setup remove <claude|codex|cursor|skill|browser> [--claude] [--dry-run]
+    friday setup doctor
 
   Options:
     --dry-run                 Report planned changes without writing anything

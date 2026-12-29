@@ -2,17 +2,17 @@ import Foundation
 import FridayCore
 
 let usage = """
-  F.R.I.D.A.Y — window-scoped macOS accessibility CLI
+  friday — window-scoped macOS accessibility CLI
 
   Usage:
-    F.R.I.D.A.Y apps
-    F.R.I.D.A.Y inspect --pid <pid> --window <exact title> [--depth 20]
-    F.R.I.D.A.Y act     --pid <pid> --window <exact title> --step '<json>' [--foreground]
-    F.R.I.D.A.Y batch   --pid <pid> --window <exact title> (--steps '<json>' | --steps-file <path> | --steps -) [--foreground]
-    F.R.I.D.A.Y scroll  --pid <pid> --window <exact title> --direction up|down [--pages 1] [--label <area>]
-    F.R.I.D.A.Y screenshot --pid <pid> --window <exact title> --out <path.png>
-    F.R.I.D.A.Y mcp     [policy options]      MCP server on stdio, read-only by default
-    F.R.I.D.A.Y setup   <claude|codex|cursor|t3|skill|browser|remove|doctor>
+    friday apps
+    friday inspect --pid <pid> --window <exact title> [--depth 20]
+    friday act     --pid <pid> --window <exact title> --step '<json>' [--foreground]
+    friday batch   --pid <pid> --window <exact title> (--steps '<json>' | --steps-file <path> | --steps -) [--foreground]
+    friday scroll  --pid <pid> --window <exact title> --direction up|down [--pages 1] [--label <area>]
+    friday screenshot --pid <pid> --window <exact title> --out <path.png>
+    friday mcp     [policy options]      MCP server on stdio, read-only by default
+    friday setup   <claude|codex|cursor|t3|skill|browser|remove|doctor>
 
   Steps:
     {"op":"press","role":"button","label":"Continue"}

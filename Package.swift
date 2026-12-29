@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-  name: "F.R.I.D.A.Y",
+  name: "friday",
   platforms: [.macOS(.v13)],
   targets: [
     .target(name: "FridayCore", path: "Sources/FridayCore"),
     .executableTarget(
-      name: "F.R.I.D.A.Y",
+      name: "friday",
       dependencies: ["FridayCore"],
-      path: "Sources/F.R.I.D.A.Y"
+      path: "Sources/friday"
     ),
     .testTarget(
       name: "FridayCoreTests",

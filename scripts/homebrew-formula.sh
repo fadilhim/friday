@@ -22,7 +22,7 @@ class Friday < Formula
   depends_on macos: :ventura
 
   def install
-    bin.install "F.R.I.D.A.Y" => "friday"
+    bin.install "friday"
     (share/"friday").install "extension"
   end
 

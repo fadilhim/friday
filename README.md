@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# F.R.I.D.A.Y
+# friday
 
 A window-scoped accessibility driver for macOS 13+, built for agents. One Swift executable that is both a CLI and an MCP server, with no daemon and no model. A small Chrome extension adds [browser tools](#browser).
 
@@ -13,7 +13,7 @@ git clone https://github.com/fadilhim/friday.git
 cd friday
 swift build -c release
 mkdir -p "$HOME/.local/bin"
-install -m 755 .build/release/F.R.I.D.A.Y "$HOME/.local/bin/friday"
+install -m 755 .build/release/friday "$HOME/.local/bin/friday"
 export PATH="$HOME/.local/bin:$PATH"
 friday setup doctor
 friday apps
@@ -76,7 +76,7 @@ friday setup browser       # native messaging manifest; prints the extension fol
 friday setup claude --write --allow-site https://example.com --allow-screenshot --force
 ```
 
-Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. After updating F.R.I.D.A.Y, reload the extension in `chrome://extensions`: an older one refuses everything once `--allow-all-sites` or `--block-site` is used. `setup remove browser` removes the manifest.
+Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. After updating friday, reload the extension in `chrome://extensions`: an older one refuses everything once `--allow-all-sites` or `--block-site` is used. `setup remove browser` removes the manifest.
 
 The tools are `friday_browser_tabs`, `_navigate`, `_read`, `_click`, `_type`, `_scroll`, `_screenshot` and `_close`.
 

@@ -20,12 +20,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ./scripts/check.sh
 swift build -c release --arch arm64 --arch x86_64
-BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/F.R.I.D.A.Y"
+BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/friday"
 
 mkdir -p dist
-cp "$BIN" dist/F.R.I.D.A.Y
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" dist/F.R.I.D.A.Y
-codesign --verify --strict dist/F.R.I.D.A.Y
+cp "$BIN" dist/friday
+codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" dist/friday
+codesign --verify --strict dist/friday
 
 ZIP="dist/friday-$VERSION-macos-universal.zip"
 rm -rf dist/package

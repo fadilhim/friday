@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("FRIDAY_BIN", ROOT / ".build/release/F.R.I.D.A.Y"))
+BINARY = Path(os.environ.get("FRIDAY_BIN", ROOT / ".build/release/friday"))
 APP = ROOT / ".build/fixtures/FixtureApp.app"
 BUNDLE = "dev.friday.fixtures"
 NATIVE = "F.R.I.D.A.Y Native Fixture"

@@ -112,7 +112,7 @@ package func browserCall(
     descriptor = try unixSocket(browserSocketPath()) { Darwin.connect($0, $1, $2) }
   } catch {
     throw CLIError(
-      "Chrome is not connected (\(error)). Run `F.R.I.D.A.Y setup browser`, install or enable "
+      "Chrome is not connected (\(error)). Run `friday setup browser`, install or enable "
         + "the F.R.I.D.A.Y extension in chrome://extensions, and keep Chrome running.")
   }
   defer { close(descriptor) }

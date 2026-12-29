@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Tests/Protocol"))
 sys.dont_write_bytecode = True
-os.environ.setdefault("FRIDAY_BIN", str(ROOT / ".build/release/F.R.I.D.A.Y"))
+os.environ.setdefault("FRIDAY_BIN", str(ROOT / ".build/release/friday"))
 from test_protocol import MCPClient, find_binary, read_frame, write_frame  # noqa: E402
 
 EXTENSION_ORIGIN = "chrome-extension://odfbmmpdheldghgcliddkdlbiiadaafb/"

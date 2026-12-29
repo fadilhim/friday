@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib integration tests for the F.R.I.D.A.Y MCP server, browser host and setup CLI."""
+"""Stdlib integration tests for the friday MCP server, browser host and setup CLI."""
 
 from __future__ import annotations
 
@@ -32,11 +32,11 @@ def find_binary() -> Path:
         if path.is_file():
             return path.resolve()
         raise RuntimeError(f"FRIDAY_BIN does not exist: {configured}")
-    for relative in (".build/debug/F.R.I.D.A.Y", ".build/release/F.R.I.D.A.Y"):
+    for relative in (".build/debug/friday", ".build/release/friday"):
         path = ROOT / relative
         if path.is_file():
             return path.resolve()
-    raise RuntimeError("build F.R.I.D.A.Y first or set FRIDAY_BIN")
+    raise RuntimeError("build friday first or set FRIDAY_BIN")
 
 
 class MCPClient:
