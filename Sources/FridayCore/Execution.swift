@@ -205,7 +205,9 @@ private func requireWritePermission(policy: ExecutionPolicy, pid: pid_t) throws 
     let bundle = bundleIdentifier(for: pid)
     guard policy.allowsWrites(forBundle: bundle) else {
       let described = bundle ?? "(unknown)"
-      let allowed = policy.allowedBundles.sorted().joined(separator: ", ")
+      let allowed =
+        policy.allowedBundles.isEmpty
+        ? "(none)" : policy.allowedBundles.sorted().joined(separator: ", ")
       throw CLIError(
         "policy denies write actions for bundle \(described); allowed bundles: \(allowed)")
     }

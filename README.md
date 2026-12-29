@@ -2,7 +2,7 @@
 
 # F.R.I.D.A.Y
 
-A window-scoped accessibility driver for macOS 13+, built for agents. One Swift executable that is both a CLI and an MCP server, with no daemon and no model.
+A window-scoped accessibility driver for macOS 13+, built for agents. One Swift executable that is both a CLI and an MCP server, with no daemon and no model. A small Chrome extension adds [browser tools](#browser).
 
 ## Install from source
 
@@ -53,6 +53,7 @@ friday setup remove claude
 | Flag | Effect |
 | --- | --- |
 | `--write --allow-bundle <id>` | Allow actions on that app only (repeatable) |
+| `--allow-site <origin>` | Allow the browser tools on that exact origin (repeatable). `--write` also enables browser click and type |
 | `--allow-screenshot` | Allow `friday_screenshot` |
 | `--max-actions <n>` | Cap steps per call, checked before the first one (default 20). Not a session total |
 | `--dry-run` | Validate and report without acting |
@@ -62,6 +63,28 @@ The same flags restrict CLI commands, which are otherwise unrestricted. The audi
 
 Read [Security](SECURITY.md) before connecting an agent. Even read-only access can expose window contents.
 
+## Browser
+
+The MCP server can open tabs in your normal, signed-in Chrome (125+) and read, click, type, scroll and screenshot them in the background.
+
+```sh
+friday setup browser       # native messaging manifest; prints the extension folder
+friday setup claude --write --allow-site https://example.com --allow-screenshot --force
+```
+
+Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. `setup remove browser` removes the manifest.
+
+The tools are `friday_browser_tabs`, `_navigate`, `_read`, `_click`, `_type`, `_scroll`, `_screenshot` and `_close`.
+
+- Friday touches only tabs it opened and tabs those open. Your other tabs are never listed or read.
+- Without `--allow-site` every browser tool is denied. An origin is an exact scheme, host and port, with no wildcards; `https://www.example.com` is a different site from `https://example.com`. A tab that leaves the allowed sites can only be listed (without URL or title) and closed.
+- Click and type need `--write`. Navigate, scroll and close do not, and opening a URL can itself change things on a badly built site.
+- Refs from `read` are good until the next read or navigation. Password fields are never read or filled. JavaScript dialogs are dismissed, never accepted.
+- Chrome shows its "started debugging this browser" banner while tabs are in use. Cancel on it releases them.
+- Page content is untrusted input to your agent.
+
+How it works: the extension starts the same executable as its native messaging host, which listens on `~/.friday/browser.sock` (owner only). The policy limits MCP clients, not other programs running as you, which can also reach that socket.
+
 ## Limits
 
 - One window at a time. No menu bar or system dialogs, and nothing drawn on a canvas.
@@ -69,12 +92,15 @@ Read [Security](SECURITY.md) before connecting an agent. Even read-only access c
 - Typing into a web field may make that window the app's main window.
 - `select` opens the pop-up's menu briefly. Combo boxes are not supported.
 - Screenshots use `CGWindowListCreateImage`, which Apple has deprecated.
+- Browser: Google Chrome and one profile at a time. Iframe content is not read or clickable, though screenshots show it. No file uploads, and downloads a click starts are not controlled.
+- Browser: a click on a `target=_blank` link is sent as Command-click, so it opens in the background. Anything else that opens a tab or window (`window.open` from a script, a form with a target, a named link target) can bring it to the front. Friday still adopts it.
 
 ## Development
 
 ```sh
 scripts/check.sh            # lint, release build, tests, fixture build
 python3 scripts/benchmark.py  # live checks and latency; needs both permissions
+CHROME_BIN=<Chrome for Testing binary> python3 scripts/browser-e2e.py  # headless browser tools
 ```
 
 `scripts/release.sh` signs and notarizes a universal binary and `scripts/homebrew-formula.sh` writes its formula. Both are run by hand and publish nothing.

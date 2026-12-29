@@ -23,6 +23,7 @@ class Friday < Formula
 
   def install
     bin.install "F.R.I.D.A.Y" => "friday"
+    (share/"friday").install "extension"
   end
 
   test do

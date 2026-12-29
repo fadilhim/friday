@@ -12,7 +12,7 @@ let usage = """
     F.R.I.D.A.Y scroll  --pid <pid> --window <exact title> --direction up|down [--pages 1] [--label <area>]
     F.R.I.D.A.Y screenshot --pid <pid> --window <exact title> --out <path.png>
     F.R.I.D.A.Y mcp     [policy options]      MCP server on stdio, read-only by default
-    F.R.I.D.A.Y setup   <claude|codex|cursor|t3|skill|remove|doctor>
+    F.R.I.D.A.Y setup   <claude|codex|cursor|t3|skill|browser|remove|doctor>
 
   Steps:
     {"op":"press","role":"button","label":"Continue"}
@@ -23,8 +23,8 @@ let usage = """
     {"op":"scroll","direction":"down","pages":1,"label":"optional scroll area"}
 
   Policy options (CLI commands are unrestricted unless one is passed):
-    --read-only, --write, --allow-bundle <id>, --allow-screenshot, --dry-run,
-    --max-actions <n>, --audit <path>
+    --read-only, --write, --allow-bundle <id>, --allow-site <origin>, --allow-screenshot,
+    --dry-run, --max-actions <n>, --audit <path>
 
   Targeting is always pid + exact window title. Every action re-resolves exactly one
   role+label inside that window; missing, changed or duplicate targets fail closed.
@@ -32,7 +32,7 @@ let usage = """
   """
 
 private let policySwitches: Set = ["--write", "--read-only", "--allow-screenshot", "--dry-run"]
-private let policyValues: Set = ["--allow-bundle", "--max-actions", "--audit"]
+private let policyValues: Set = ["--allow-bundle", "--allow-site", "--max-actions", "--audit"]
 
 /// Command options split into command arguments and execution-policy flags.
 struct Options {
@@ -153,6 +153,8 @@ func run(_ arguments: [String]) throws {
     return
   }
   let rest = Array(arguments.dropFirst())
+  // Chrome launches this binary as the extension's native messaging host.
+  if command == browserExtensionOrigin { runNativeHost() }
   if command == "mcp" { return try runMCP(rest) }
   if command == "setup" { return try runSetup(rest) }
 

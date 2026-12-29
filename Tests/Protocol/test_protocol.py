@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Stdlib integration tests for the F.R.I.D.A.Y MCP server and setup CLI."""
+"""Stdlib integration tests for the F.R.I.D.A.Y MCP server, browser host and setup CLI."""
 
 from __future__ import annotations
 
 import json
 import os
 import select
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+EXTENSION_ORIGIN = "chrome-extension://odfbmmpdheldghgcliddkdlbiiadaafb/"
+SITE = "https://example.com"
+BROWSER_TOOLS = {
+    f"friday_browser_{name}"
+    for name in ("tabs", "navigate", "read", "click", "type", "scroll", "screenshot", "close")
+}
 
 
 def find_binary() -> Path:
@@ -169,7 +178,8 @@ class MCPTests(unittest.TestCase):
                 "friday_batch",
                 "friday_scroll",
                 "friday_screenshot",
-            },
+            }
+            | BROWSER_TOOLS,
         )
         code, stdout, _ = client.close()
         self.assertEqual(code, 0)
@@ -345,6 +355,181 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(rest, b"")
         if client.process.stderr:
             client.process.stderr.close()
+
+
+def read_frame(stream) -> dict | None:
+    header = stream.read(4)
+    if len(header) < 4:
+        return None
+    return json.loads(stream.read(struct.unpack("=I", header)[0]))
+
+
+def write_frame(stream, message: dict) -> None:
+    data = json.dumps(message).encode("utf-8")
+    stream.write(struct.pack("=I", len(data)) + data)
+    stream.flush()
+
+
+def short_home(test: unittest.TestCase) -> Path:
+    """A temporary HOME short enough to hold a Unix socket path."""
+    directory = tempfile.TemporaryDirectory(dir="/tmp", prefix="friday-")
+    test.addCleanup(directory.cleanup)
+    return Path(directory.name)
+
+
+class FakeHost:
+    """Stands in for the native host on its socket and records the requests."""
+
+    def __init__(self, home: Path, replies: dict[str, dict]):
+        (home / ".friday").mkdir(mode=0o700)
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(home / ".friday/browser.sock"))
+        self.server.listen()
+        self.replies = replies
+        self.requests: list[dict] = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            with connection, connection.makefile("rwb") as stream:
+                request = read_frame(stream)
+                self.requests.append(request)
+                write_frame(stream, {"id": request["id"], **self.replies[request["method"]]})
+
+
+class BrowserTests(unittest.TestCase):
+    def client(self, home: Path, *arguments: str) -> MCPClient:
+        client = MCPClient(list(arguments), {**os.environ, "HOME": str(home)})
+        self.addCleanup(MCPTests._cleanup_client, client)
+        client.initialize()
+        return client
+
+    def call(self, client: MCPClient, tool: str, **arguments: object) -> dict:
+        return client.request(
+            2, "tools/call", {"name": f"friday_browser_{tool}", "arguments": arguments}
+        )
+
+    def test_schemas_are_strict_and_bad_arguments_are_protocol_errors(self) -> None:
+        client = self.client(short_home(self), "--allow-site", SITE, "--write")
+        for tool in client.request(2, "tools/list")["result"]["tools"]:
+            if tool["name"] in BROWSER_TOOLS:
+                self.assertIs(tool["inputSchema"]["additionalProperties"], False)
+                self.assertIn("untrusted", tool["description"])
+        for tool, arguments in [
+            ("tabs", {"tabId": 1}),
+            ("navigate", {}),
+            ("read", {"tabId": 0}),
+            ("click", {"tabId": 1}),
+            ("type", {"tabId": 1, "ref": "a-0", "text": "x", "submit": 1}),
+            ("scroll", {"tabId": 1, "direction": "left"}),
+            ("screenshot", {"tabId": 1, "path": "/tmp/x.png"}),
+        ]:
+            response = self.call(client, tool, **arguments)
+            self.assertEqual(response["error"]["code"], -32602, tool)
+
+    def test_policy_denials_never_reach_the_host(self) -> None:
+        home = short_home(self)
+        host = FakeHost(home, {})
+        cases = [
+            ([], "tabs", {}, "--allow-site"),
+            ([], "close", {"tabId": 1}, "--allow-site"),
+            (["--allow-site", SITE], "click", {"tabId": 1, "ref": "a-0"}, "read-only"),
+            (["--allow-site", SITE], "screenshot", {"tabId": 1}, "--allow-screenshot"),
+            (["--allow-site", SITE], "navigate", {"url": "file:///etc/passwd"}, "http"),
+            (["--allow-site", SITE, "--max-actions", "0"], "close", {"tabId": 1}, "budget"),
+        ]
+        for flags, tool, arguments, reason in cases:
+            result = self.call(self.client(home, *flags), tool, **arguments)["result"]
+            self.assertTrue(result["isError"], tool)
+            self.assertIn(reason, result["content"][0]["text"], tool)
+
+        dry = self.client(home, "--allow-site", SITE, "--dry-run")
+        result = self.call(dry, "navigate", url=f"{SITE}/a")["result"]
+        self.assertTrue(json.loads(result["content"][0]["text"])["dryRun"])
+        self.assertEqual(host.requests, [])
+
+    def test_missing_host_says_how_to_connect(self) -> None:
+        client = self.client(short_home(self), "--allow-site", SITE)
+        result = self.call(client, "tabs")["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("setup browser", result["content"][0]["text"])
+
+    def test_requests_carry_the_allowed_sites_and_replies_are_passed_through(self) -> None:
+        home = short_home(self)
+        host = FakeHost(
+            home,
+            {
+                "type": {"ok": True, "result": {"typed": True}},
+                "screenshot": {"ok": True, "result": {"data": "aGk="}},
+                "read": {"ok": False, "error": "stale ref: read the page again"},
+            },
+        )
+        audit = home / "audit.jsonl"
+        client = self.client(
+            home, "--write", "--allow-screenshot", "--audit", str(audit),
+            "--allow-site", "HTTPS://Example.com:443/", "--allow-site", "http://localhost:3000",
+        )
+        typed = self.call(client, "type", tabId=7, ref="ab-1", text="hello", submit=True)
+        self.assertEqual(json.loads(typed["result"]["content"][0]["text"]), {"typed": True})
+        request = host.requests[0]
+        self.assertEqual(request["method"], "type")
+        self.assertEqual(request["sites"], ["http://localhost:3000", SITE])
+        self.assertEqual(
+            request["params"], {"tabId": 7, "ref": "ab-1", "text": "hello", "submit": True}
+        )
+        self.assertGreater(request["deadline"], time.time() * 1000)
+
+        image = self.call(client, "screenshot", tabId=7)["result"]["content"][0]
+        self.assertEqual(image, {"type": "image", "data": "aGk=", "mimeType": "image/png"})
+
+        failed = self.call(client, "read", tabId=7)["result"]
+        self.assertTrue(failed["isError"])
+        self.assertIn("read the page again", failed["content"][0]["text"])
+
+        log = audit.read_text()
+        self.assertIn("browser_type", log)
+        for leak in ("hello", "ab-1", "example", "stale"):
+            self.assertNotIn(leak, log)
+
+    def test_native_host_relays_between_the_socket_and_chrome(self) -> None:
+        home = short_home(self)
+        host = subprocess.Popen(
+            [str(find_binary()), EXTENSION_ORIGIN],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "HOME": str(home)},
+        )
+        self.addCleanup(host.stdout.close)
+        self.addCleanup(host.kill)
+        path = home / ".friday/browser.sock"
+        deadline = time.monotonic() + 5
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+        client = self.client(home, "--allow-site", SITE)
+        client.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "friday_browser_tabs", "arguments": {}},
+            }
+        )
+        # This test plays Chrome on the host's stdio.
+        forwarded = read_frame(host.stdout)
+        self.assertEqual(forwarded["method"], "tabs")
+        write_frame(host.stdin, {"id": forwarded["id"], "ok": True, "result": {"tabs": []}})
+        result = client.read_message()["result"]
+        self.assertEqual(json.loads(result["content"][0]["text"]), {"tabs": []})
+
+        host.stdin.close()
+        self.assertEqual(host.wait(timeout=5), 0)
+        self.assertFalse(path.exists())
 
 
 class SetupTestCase(unittest.TestCase):
@@ -591,6 +776,42 @@ sys.exit(2)
         removed = self.run_setup("t3", "--remove", check=True)
         self.assertEqual(json.loads(removed.stdout), {"name": "friday", "server": None})
 
+    def test_browser_manifest_is_idempotent_guards_conflicts_and_is_removed(self) -> None:
+        manifest = (
+            self.home / "Library/Application Support/Google/Chrome/NativeMessagingHosts"
+            / "com.padollabs.friday.json"
+        )
+        dry = self.run_setup("browser", "--dry-run", check=True)
+        self.assertEqual(self.json_lines(dry)[0]["action"], "would-add")
+        self.assertFalse(manifest.exists())
+
+        added = self.json_lines(self.run_setup("browser", check=True))[0]
+        self.assertEqual(added["action"], "added")
+        self.assertIn(str(ROOT / "extension"), added["detail"])
+        data = json.loads(manifest.read_text())
+        self.assertEqual(data["path"], str(self.binary))
+        self.assertEqual(data["allowed_origins"], [EXTENSION_ORIGIN])
+        again = self.run_setup("browser", check=True)
+        self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
+
+        manifest.write_text("{}")
+        self.assertNotEqual(self.run_setup("browser").returncode, 0)
+        self.assertEqual(manifest.read_text(), "{}")
+        forced = self.run_setup("browser", "--force", check=True)
+        self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
+
+        removed = self.run_setup("remove", "browser", check=True)
+        self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
+        self.assertFalse(manifest.exists())
+
+    def test_allow_site_is_passed_to_clients(self) -> None:
+        result = self.run_setup("t3", "--write", "--allow-site", SITE, check=True)
+        self.assertEqual(
+            json.loads(result.stdout)["server"]["args"],
+            ["mcp", "--write", "--allow-site", SITE],
+        )
+        self.assertNotEqual(self.run_setup("t3", "--allow-site", "*.example.com").returncode, 0)
+
     def test_policy_requires_bundle_for_write(self) -> None:
         result = self.run_setup("t3", "--write")
         self.assertNotEqual(result.returncode, 0)
@@ -647,6 +868,7 @@ sys.exit(2)
         self.assertEqual(data["binary"], str(self.binary))
         self.assertIn("clients", data)
         self.assertIn("skills", data)
+        self.assertEqual(data["browser"], {"manifestInstalled": False, "hostReachable": False})
         self.assertEqual(result.stderr, "")
 
 

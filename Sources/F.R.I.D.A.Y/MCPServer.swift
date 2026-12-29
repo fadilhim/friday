@@ -5,7 +5,7 @@ import FridayCore
 /// Runs the Foundation-only MCP stdio server.
 ///
 /// `arguments` are the policy arguments that follow the `mcp` verb
-/// (`--allow-bundle`, `--write`, `--read-only`, `--allow-screenshot`,
+/// (`--allow-bundle`, `--allow-site`, `--write`, `--read-only`, `--allow-screenshot`,
 /// `--dry-run`, `--max-actions`, `--audit`). The default is read-only.
 /// stdout carries JSON-RPC messages only; diagnostics never go to stdout.
 func runMCP(_ arguments: [String]) throws {
@@ -27,7 +27,7 @@ private struct MCPRequestError: Error {
   let message: String
 }
 
-private struct MCPArgumentError: Error {
+struct MCPArgumentError: Error {
   let message: String
 }
 
@@ -302,7 +302,10 @@ private struct MCPServer {
       return executeScreenshot(pid: target.pid, window: target.window)
 
     default:
-      throw MCPRequestError(code: -32602, message: "Unknown tool: \(name)")
+      guard let op = mcpBrowserOp(name) else {
+        throw MCPRequestError(code: -32602, message: "Unknown tool: \(name)")
+      }
+      return runBrowserTool(try mcpBrowserRequest(op, arguments))
     }
   }
 
@@ -316,14 +319,6 @@ private struct MCPServer {
       throw MCPArgumentError(message: "window must be a non-empty string")
     }
     return (pid, window)
-  }
-
-  private func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: String)
-    throws
-  {
-    for key in arguments.keys where !allowed.contains(key) {
-      throw MCPArgumentError(message: "\(tool) does not accept argument \"\(key)\"")
-    }
   }
 
   private func validateStep(_ value: Any, context: String) throws {
@@ -408,20 +403,6 @@ private struct MCPServer {
     }
   }
 
-  private func integerValue(_ value: Any) -> Int? {
-    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
-      return nil
-    }
-    return Int(exactly: number.doubleValue)
-  }
-
-  private func numberValue(_ value: Any) -> Double? {
-    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
-      return nil
-    }
-    return number.doubleValue
-  }
-
   private func executeApps() -> [String: Any] {
     awaitEngine(["op": "apps"])
   }
@@ -451,6 +432,19 @@ private struct MCPServer {
     ]
     if isFailedOutcome(data) { result["isError"] = true }
     return result
+  }
+
+  private func runBrowserTool(_ request: BrowserRequest) -> [String: Any] {
+    do {
+      let output = try executeBrowser(request, policy: policy)
+      guard request.op == .screenshot, !policy.dryRun else { return formatEngineOutput(output) }
+      guard let result = try JSONSerialization.jsonObject(with: output) as? [String: Any],
+        let image = result["data"] as? String
+      else { return errorToolResult("screenshot did not produce an image") }
+      return ["content": [["type": "image", "data": image, "mimeType": "image/png"]]]
+    } catch {
+      return errorToolResult(String(describing: error))
+    }
   }
 
   private func errorToolResult(_ message: String) -> [String: Any] {
@@ -518,6 +512,28 @@ private struct MCPServer {
     line.append(0x0A)
     try? FileHandle.standardOutput.write(contentsOf: line)
   }
+}
+
+func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: String)
+  throws
+{
+  for key in arguments.keys where !allowed.contains(key) {
+    throw MCPArgumentError(message: "\(tool) does not accept argument \"\(key)\"")
+  }
+}
+
+func integerValue(_ value: Any) -> Int? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+    return nil
+  }
+  return Int(exactly: number.doubleValue)
+}
+
+func numberValue(_ value: Any) -> Double? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+    return nil
+  }
+  return number.doubleValue
 }
 
 private func mcpTargetProperties() -> [String: Any] {
@@ -679,5 +695,5 @@ private func mcpToolDefinitions() -> [[String: Any]] {
         "Capture only the named window and return it as a base64 PNG image. No caller-supplied output path.",
       "inputSchema": targetSchema(),
     ],
-  ]
+  ] + mcpBrowserToolDefinitions()
 }

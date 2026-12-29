@@ -4,6 +4,14 @@ import Foundation
 /// The only operation names an audit record can carry; anything else is omitted.
 enum AuditOp: String, Encodable {
   case apps, inspect, act, batch, scroll, screenshot, press, focus, set, select, expect
+  case browserTabs = "browser_tabs"
+  case browserNavigate = "browser_navigate"
+  case browserRead = "browser_read"
+  case browserClick = "browser_click"
+  case browserType = "browser_type"
+  case browserScroll = "browser_scroll"
+  case browserScreenshot = "browser_screenshot"
+  case browserClose = "browser_close"
 }
 
 /// Fixed failure categories. Error messages echo window titles, labels, values and paths,
