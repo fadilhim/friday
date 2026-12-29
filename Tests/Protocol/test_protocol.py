@@ -236,6 +236,58 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(scroll_props["pages"]["exclusiveMinimum"], 0)
         client.close()
 
+    def test_foreground_is_a_boolean_on_act_and_batch_only(self) -> None:
+        client = self.make_client()
+        client.initialize()
+        tools = {tool["name"]: tool for tool in client.request(2, "tools/list")["result"]["tools"]}
+        for name, tool in tools.items():
+            schema = tool["inputSchema"]
+            if name in ("friday_act", "friday_batch"):
+                self.assertEqual(schema["properties"]["foreground"]["type"], "boolean", name)
+                self.assertIn("Ask the user", schema["properties"]["foreground"]["description"])
+                self.assertNotIn("foreground", schema["required"])
+            else:
+                self.assertNotIn("foreground", schema["properties"], name)
+
+        target = {"pid": 2147483646, "window": "x"}
+        press = {"op": "press", "role": "button", "label": "Go"}
+        for request_id, (name, extra) in enumerate(
+            [
+                ("friday_act", {"step": press, "foreground": 1}),
+                ("friday_batch", {"steps": [press], "foreground": "true"}),
+                ("friday_scroll", {"foreground": True}),
+            ],
+            start=3,
+        ):
+            response = client.request(
+                request_id, "tools/call", {"name": name, "arguments": {**target, **extra}}
+            )
+            self.assertEqual(response["error"]["code"], -32602, name)
+
+        # It reaches the engine, and does not get past the read-only default.
+        denied = client.request(
+            9,
+            "tools/call",
+            {"name": "friday_act", "arguments": {**target, "step": press, "foreground": True}},
+        )["result"]
+        self.assertTrue(denied["isError"])
+        self.assertIn("read-only", denied["content"][0]["text"])
+        client.close()
+
+    def test_cli_refuses_select_without_foreground(self) -> None:
+        step = {"op": "select", "role": "popupbutton", "label": "Plan", "value": "Pro"}
+        command = [
+            str(find_binary()), "act", "--pid", "2147483646", "--window", "x",
+            "--step", json.dumps(step), "--dry-run",
+        ]
+        refused = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("could interrupt the user", refused.stdout)
+        allowed = subprocess.run(
+            [*command, "--foreground"], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stdout)
+
     def test_parse_error_and_invalid_requests_survive(self) -> None:
         client = self.make_client()
         client.send_raw(b"{not json\n")

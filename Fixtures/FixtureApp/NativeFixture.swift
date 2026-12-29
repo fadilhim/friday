@@ -176,8 +176,6 @@ final class NativeWindowController {
     popupButton.action = #selector(controlChanged)
     comboBox.target = self
     comboBox.action = #selector(controlChanged)
-
-    window.makeKeyAndOrderFront(nil)
   }
 
   func values() -> NativeControlValues {

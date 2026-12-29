@@ -104,6 +104,8 @@ package struct ExecutionRequest: Codable, Sendable {
   package var label: String?
   package var path: String?
   package var depth: Int?
+  /// The user agreed that act or batch may interrupt them. See Background.swift.
+  package var foreground: Bool?
 
   package init(op: String) {
     self.op = op
@@ -220,6 +222,20 @@ private func requireScreenshotPermission(policy: ExecutionPolicy) throws {
   }
 }
 
+/// Refuses, before any step runs, the steps already known to be interrupting. Frontmost is
+/// asked again at each step, because the user can switch apps during a batch.
+private func refuseInterruptingSteps(
+  _ steps: [Step], targetIsFrontmost: Bool, foreground: Bool
+) throws {
+  for step in steps {
+    guard let action = InterruptingAction(rawValue: step.op),
+      let refusal = interruptionRefusal(
+        action, targetIsFrontmost: targetIsFrontmost, foreground: foreground)
+    else { continue }
+    throw refusal
+  }
+}
+
 /// Executes one request under the given policy and returns the outcome as JSON.
 ///
 /// `op` is `apps`, `inspect`, `act`, `batch`, `scroll` or `screenshot`. Validation,
@@ -277,6 +293,8 @@ private func executeRequest(
     if isMutating(step.op) {
       try requireWritePermission(policy: policy, pid: pid)
     }
+    let foreground = request.foreground ?? false
+    try refuseInterruptingSteps([step], targetIsFrontmost: false, foreground: foreground)
     if policy.dryRun {
       let outcome = BatchOutcome(
         completed: 0, total: 1,
@@ -288,7 +306,9 @@ private func executeRequest(
     }
     try requireAccessibility()
     let window = try resolveWindow(pid: pid, title: title)
-    let outcome = try runBatch([step], window: window, policy: policy, audit: audit)
+    try refuseInterruptingSteps(
+      [step], targetIsFrontmost: isFrontmost(pid), foreground: foreground)
+    let outcome = try runBatch([step], window: window, foreground: foreground, audit: audit)
     return try encodeJSON(outcome)
 
   case "batch":
@@ -301,6 +321,8 @@ private func executeRequest(
     if steps.contains(where: { isMutating($0.op) }) {
       try requireWritePermission(policy: policy, pid: pid)
     }
+    let foreground = request.foreground ?? false
+    try refuseInterruptingSteps(steps, targetIsFrontmost: false, foreground: foreground)
     if policy.dryRun {
       let outcome = BatchOutcome(
         completed: 0, total: steps.count,
@@ -312,7 +334,9 @@ private func executeRequest(
     }
     try requireAccessibility()
     let window = try resolveWindow(pid: pid, title: title)
-    let outcome = try runBatch(steps, window: window, policy: policy, audit: audit)
+    try refuseInterruptingSteps(
+      steps, targetIsFrontmost: isFrontmost(pid), foreground: foreground)
+    let outcome = try runBatch(steps, window: window, foreground: foreground, audit: audit)
     return try encodeJSON(outcome)
 
   case "scroll":
@@ -336,8 +360,12 @@ private func executeRequest(
     }
     try requireAccessibility()
     let window = try resolveWindow(pid: pid, title: title)
-    let outcome = try scrollWindow(
-      window, direction: direction, pages: pages, label: request.label)
+    let wasFrontmost = isFrontmost(pid)
+    var outcome = try scrollWindow(
+      window, direction: direction, pages: pages, label: request.label, foreground: false)
+    if outcome.error == nil, cameForwardAfterStep(pid, wasFrontmost: wasFrontmost) {
+      outcome.error = "stopped: the target app came to the front during the scroll"
+    }
     let output = try encodeJSON(outcome)
     try audit?.append(
       AuditEvent(event: .result, op: request.op, pid: pid, changed: outcome.changed))
@@ -389,35 +417,62 @@ private func plannedStepResult(_ step: Step) -> StepResult {
 }
 
 /// Runs steps sequentially. Stops at the first failure and never retries an action.
+/// In background mode it also stops once the target app comes to the front.
 private func runBatch(
-  _ steps: [Step], window: ResolvedWindow, policy: ExecutionPolicy, audit: AuditLog?
+  _ steps: [Step], window: ResolvedWindow, foreground: Bool, audit: AuditLog?
 ) throws -> BatchOutcome {
   var results: [StepResult] = []
+  var completed = 0
+  // Carried from step to step, so an app that activates itself late is still caught.
+  var wasFrontmost = !foreground && isFrontmost(window.pid)
   for step in steps {
     try audit?.append(AuditEvent(event: .step, op: step.op, pid: window.pid))
-    let result: StepResult
+    var result = StepResult(op: step.op, role: step.role, label: step.label)
+    var failure: (any Error)?
+    var started = false
+    var dispatched = false
     do {
+      if !foreground {
+        let now = isFrontmost(window.pid)
+        if targetCameForward(wasFrontmost: wasFrontmost, isFrontmost: now) {
+          throw CLIError("stopped: the target app came to the front, so this step did not run")
+        }
+        wasFrontmost = now
+      }
+      started = true
       try verifyWindow(window)
-      result = try runStep(step, window: window)
+      result = try runStep(
+        step, window: window, foreground: foreground, dispatched: &dispatched)
+      completed += 1
     } catch {
-      let message = (error as? CLIError)?.description ?? String(describing: error)
-      var failure = StepResult(op: step.op, error: message)
-      failure.role = step.role
-      failure.label = step.label
-      results.append(failure)
-      try audit?.append(
-        AuditEvent(event: .error, op: step.op, pid: window.pid, error: error))
-      return BatchOutcome(
-        completed: results.count - 1, total: steps.count, steps: results, error: message)
+      failure = error
     }
+    var message = failure.map { ($0 as? CLIError)?.description ?? String(describing: $0) }
+    if started, !foreground, isMutating(step.op),
+      cameForwardAfterStep(window.pid, wasFrontmost: wasFrontmost)
+    {
+      let note = cameForwardNote(failure: message, dispatched: dispatched)
+      message = message.map { "\($0); \(note)" } ?? note
+      failure = failure ?? CLIError(note)
+    }
+    result.error = message
     results.append(result)
+    if let failure {
+      try audit?.append(
+        AuditEvent(event: .error, op: step.op, pid: window.pid, error: failure))
+      return BatchOutcome(
+        completed: completed, total: steps.count, steps: results, error: message)
+    }
     try audit?.append(
       AuditEvent(event: .result, op: step.op, pid: window.pid, changed: result.changed))
   }
-  return BatchOutcome(completed: results.count, total: steps.count, steps: results, error: nil)
+  return BatchOutcome(completed: completed, total: steps.count, steps: results, error: nil)
 }
 
-private func runStep(_ step: Step, window: ResolvedWindow) throws -> StepResult {
+/// `dispatched` is set once the step goes on to act, after everything has been looked up.
+private func runStep(
+  _ step: Step, window: ResolvedWindow, foreground: Bool, dispatched: inout Bool
+) throws -> StepResult {
   switch step.op {
   case "press", "focus", "set", "select":
     guard let role = step.role, let label = step.label else {
@@ -426,11 +481,23 @@ private func runStep(_ step: Step, window: ResolvedWindow) throws -> StepResult 
     let target = try resolveTargetWhenReady(in: window.element, role: role, label: label)
     // Lookup may have retried; make sure the same window is still live before acting.
     try verifyWindow(window)
+    dispatched = true
     switch step.op {
     case "press":
+      if let action = InterruptingAction(pressingRole: FridayCore.role(of: target.element)),
+        let refusal = interruptionRefusal(
+          action, targetIsFrontmost: isFrontmost(window.pid), foreground: foreground)
+      {
+        throw refusal
+      }
       try press(target)
       return StepResult(op: step.op, role: target.role, label: target.label)
     case "focus":
+      if let refusal = interruptionRefusal(
+        .focus, targetIsFrontmost: isFrontmost(window.pid), foreground: foreground)
+      {
+        throw refusal
+      }
       let error = AXUIElementSetAttributeValue(
         target.element, axFocusedAttribute, kCFBooleanTrue)
       guard error == .success else {
@@ -448,13 +515,15 @@ private func runStep(_ step: Step, window: ResolvedWindow) throws -> StepResult 
       guard let value = step.value else {
         throw CLIError("set requires value", code: 2)
       }
-      let method = try setValue(target, window: window, value: value)
+      let method = try setValue(target, window: window, value: value, foreground: foreground)
       return StepResult(op: step.op, role: target.role, label: target.label, method: method)
     }
 
   case "scroll":
     let outcome = try scrollWindow(
-      window, direction: step.direction ?? "down", pages: step.pages ?? 1, label: step.label)
+      window, direction: step.direction ?? "down", pages: step.pages ?? 1, label: step.label,
+      foreground: foreground, willAct: { dispatched = true })
+    if let error = outcome.error { throw CLIError(error) }
     guard outcome.changed else {
       throw CLIError("scroll did not move window \"\(window.title)\"")
     }

@@ -39,6 +39,17 @@ private let fridaySkillMarkdown = #"""
 
   `--steps-file <path>` or `--steps -` (stdin) avoids shell quoting. `act --step '<json>'` runs one step.
 
+  ## Background and foreground
+
+  The user keeps working on the same Mac, so background is the default. These are refused:
+
+  - `select`, and `press` on a pop-up or menu button, always: they open a real menu, which can raise the window.
+  - `focus`, and `set` when the direct write does not apply (web fields often), while the target app is frontmost.
+
+  A refused step changes nothing, with one exception: a refused `set` fallback has already tried the direct write, which did not take effect when read back, so inspect the field. In a batch, earlier steps may already have run, so check `completed`. Tell the user the step could interrupt them, ask, and only after a yes retry what did not run with `foreground: true` (`friday_act`, `friday_batch`) or `--foreground` (`act`, `batch`). It never widens policy.
+
+  In background mode a batch or scroll also stops if the target app comes to the front. The step may have run; do not resend it. Typing stops if the field loses focus, and the text may be partly written.
+
   Steps:
 
   - `press`: role + label, for buttons, checkboxes, radio buttons, links, menu items.

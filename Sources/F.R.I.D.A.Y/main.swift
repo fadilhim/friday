@@ -7,8 +7,8 @@ let usage = """
   Usage:
     F.R.I.D.A.Y apps
     F.R.I.D.A.Y inspect --pid <pid> --window <exact title> [--depth 20]
-    F.R.I.D.A.Y act     --pid <pid> --window <exact title> --step '<json>'
-    F.R.I.D.A.Y batch   --pid <pid> --window <exact title> (--steps '<json>' | --steps-file <path> | --steps -)
+    F.R.I.D.A.Y act     --pid <pid> --window <exact title> --step '<json>' [--foreground]
+    F.R.I.D.A.Y batch   --pid <pid> --window <exact title> (--steps '<json>' | --steps-file <path> | --steps -) [--foreground]
     F.R.I.D.A.Y scroll  --pid <pid> --window <exact title> --direction up|down [--pages 1] [--label <area>]
     F.R.I.D.A.Y screenshot --pid <pid> --window <exact title> --out <path.png>
     F.R.I.D.A.Y mcp     [policy options]      MCP server on stdio, read-only by default
@@ -21,6 +21,10 @@ let usage = """
     {"op":"select","role":"popupbutton","label":"Plan","value":"Pro"}
     {"op":"expect","role":"checkbox","label":"Terms","checked":true,"timeoutMs":2000}
     {"op":"scroll","direction":"down","pages":1,"label":"optional scroll area"}
+
+  Steps that could interrupt the user (select, pressing a pop-up or menu button, and focus or
+  typing in the frontmost app) are refused. Pass --foreground to act or batch only after the
+  user agreed.
 
   Policy options (CLI commands are unrestricted unless one is passed):
     --read-only, --write, --allow-bundle <id>, --allow-site <origin>, --allow-all-sites,
@@ -53,6 +57,8 @@ struct Options {
       index += 1
       if argument == "--help" {
         values["help"] = "1"
+      } else if argument == "--foreground" {
+        values["foreground"] = "1"
       } else if policySwitches.contains(argument) {
         policy.append(argument)
       } else {
@@ -119,6 +125,10 @@ private func readSteps(_ options: Options) throws -> [Step] {
 
 private func makeRequest(_ command: String, _ options: Options) throws -> ExecutionRequest {
   var request = ExecutionRequest(op: command)
+  request.foreground = options.values["foreground"] != nil
+  if request.foreground == true, command != "act", command != "batch" {
+    throw CLIError("--foreground applies only to act and batch", code: 2)
+  }
   if command == "apps" { return request }
   request.pid = try options.pid()
   request.window = try options.required("window")

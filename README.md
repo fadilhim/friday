@@ -38,6 +38,8 @@ The process running it needs Accessibility permission, plus Screen Recording for
 - A press is sent once and never retried. A batch stops at the first failed step.
 - `set` reads the value back before reporting success. Secure fields are never read or written.
 - Steps are `press`, `set`, `focus`, `select` (pop-up buttons), `expect` and `scroll`.
+- Background is the default, so you can keep working. `select` and a `press` on a pop-up or menu button are refused, and so are `focus` and the typing fallback of `set` while the target app is frontmost. `--foreground` on `act` and `batch` (`foreground: true` in MCP) allows them; agents are told to ask first. It does not widen policy.
+- In background mode a batch or scroll stops if the target app comes to the front. Friday does not switch you back.
 - Exit codes: 0 success, 1 failure, 2 usage or invalid input, 3 missing permission.
 
 ## MCP
@@ -99,6 +101,7 @@ How it works: the extension starts the same executable as its native messaging h
 - WebKit builds its tree on first use and only for a window that has been shown. A freshly opened or never-visible web view can look empty; inspect again.
 - Typing into a web field may make that window the app's main window.
 - `select` opens the pop-up's menu briefly. Combo boxes are not supported.
+- Background mode cannot stop an app from activating itself; it notices afterwards. A window that is hidden or on another Space may not be found, and Friday can only suggest another Space with Screen Recording permission. A locked screen is reported when a window lookup fails.
 - Screenshots use `CGWindowListCreateImage`, which Apple has deprecated.
 - Browser: Google Chrome and one profile at a time. Iframe content is not read or clickable, though screenshots show it. No file uploads, and downloads a click starts are not controlled.
 - Browser: when another extension inserts its frame just as Friday clicks or types, the call reports that the action may have happened and is not repeated. An extension that does so on every focus or mouse press makes `type` report this each time, and `submit` or the click may not go through. Turn that extension off for the site. A page dialog that opens in the moment Friday is detached is not dismissed or reported by Friday.

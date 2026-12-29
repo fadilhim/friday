@@ -98,10 +98,40 @@ package func resolveWindow(pid: pid_t, title wanted: String) throws -> ResolvedW
     }
     if attempt < 10 { Thread.sleep(forTimeInterval: 0.1) }
   }
-  let listed = lastTitles.filter { !$0.isEmpty }
   throw CLIError(
-    "window not found: \"\(wantedTitle)\" for pid \(pid)"
-      + (listed.isEmpty ? "" : " (available: \(listed.joined(separator: " | ")))"))
+    windowNotFoundMessage(
+      title: wantedTitle, pid: pid, available: lastTitles.filter { !$0.isEmpty },
+      screenLocked: isScreenLocked(),
+      appHidden: boolAttribute(app, kAXHiddenAttribute as CFString) == true,
+      offScreen: hasOffScreenWindow(pid: pid, title: wantedTitle)))
+}
+
+/// Says why a window lookup probably failed.
+func windowNotFoundMessage(
+  title: String, pid: pid_t, available: [String], screenLocked: Bool, appHidden: Bool,
+  offScreen: Bool
+) -> String {
+  if screenLocked { return "screen is locked: cannot reach window \"\(title)\" for pid \(pid)" }
+  var message = "window not found: \"\(title)\" for pid \(pid)"
+  if !available.isEmpty { message += " (available: \(available.joined(separator: " | ")))" }
+  if appHidden {
+    message += "; the app is hidden"
+  } else if offScreen {
+    message += "; a window with this title is not on screen, it may be on another Space"
+  }
+  return message
+}
+
+/// Whether CoreGraphics knows an off-screen window with this title. It reports titles only
+/// with Screen Recording permission, so false can also mean unknown.
+private func hasOffScreenWindow(pid: pid_t, title: String) -> Bool {
+  let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+  return list.contains {
+    ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+      && ($0[kCGWindowLayer as String] as? Int) == 0
+      && ($0[kCGWindowName as String] as? String) == title
+      && ($0[kCGWindowIsOnscreen as String] as? Bool) != true
+  }
 }
 
 /// Confirms the exact title still resolves to the same live window element. A closed,
@@ -145,6 +175,7 @@ package struct ScrollOutcome: Encodable, Sendable {
   package let after: Double?
   package let changed: Bool
   package var dryRun: Bool? = nil
+  package var error: String? = nil
 }
 
 private func scrollAreaCandidates(in window: AXUIElement) throws -> [AXUIElement] {
@@ -169,13 +200,19 @@ private func scrollAreaLabel(_ area: AXUIElement) -> String {
 
 /// Scrolls one window's scroll area and reports the observed position.
 /// Prefers the vertical scrollbar value because it is readable and verifiable.
+///
+/// Unless `foreground`, page actions stop once an app that started behind comes to the front,
+/// and the outcome carries the partial position and an `error`. `willAct` runs after the
+/// lookup, before anything is written.
 package func scrollWindow(
-  _ resolved: ResolvedWindow, direction: String, pages: Double, label wantedLabel: String?
+  _ resolved: ResolvedWindow, direction: String, pages: Double, label wantedLabel: String?,
+  foreground: Bool, willAct: () -> Void = {}
 ) throws -> ScrollOutcome {
   guard direction == "up" || direction == "down" else {
     throw CLIError("--direction must be up or down", code: 2)
   }
   guard pages > 0, pages <= 20 else { throw CLIError("--pages must be between 0 and 20", code: 2) }
+  let wasFrontmost = foreground || isFrontmost(resolved.pid)
   var areas: [AXUIElement] = []
   for attempt in 0...10 {
     areas = try scrollAreaCandidates(in: resolved.element)
@@ -203,6 +240,7 @@ package func scrollWindow(
   let bar = axElement(attribute(area, kAXVerticalScrollBarAttribute as CFString))
   let before = bar.flatMap { numberAttribute($0, axValueAttribute) }
   let delta = pages * 0.2 * (direction == "down" ? 1 : -1)
+  willAct()
 
   if let bar, let before {
     let target = min(max(before + delta, 0), 1)
@@ -233,12 +271,17 @@ package func scrollWindow(
   let actionError = AXUIElementCopyActionNames(area, &actionNames)
   let actions = actionError == .success ? (actionNames as? [String]) ?? [] : []
   var performed = 0
+  var stopped: String?
   if actions.contains(action) {
-    for _ in 0..<Int(pages.rounded(.up))
-    where AXUIElementPerformAction(area, action as CFString)
-      == .success
-    {
-      performed += 1
+    let count = Int(pages.rounded(.up))
+    for sent in 0..<count {
+      if cameForwardAfterStep(resolved.pid, wasFrontmost: wasFrontmost) {
+        stopped =
+          "stopped: the target app came to the front during the scroll, after \(sent) of "
+          + "\(count) page actions; the rest were not sent"
+        break
+      }
+      if AXUIElementPerformAction(area, action as CFString) == .success { performed += 1 }
     }
     Thread.sleep(forTimeInterval: 0.05)
   }
@@ -247,9 +290,13 @@ package func scrollWindow(
     if let before, let after { return abs(after - before) > 0.0001 }
     return performed > 0
   }()
+  // A batch step reports only the error, so the position goes into it as well.
+  if let message = stopped, let before, let after {
+    stopped = message + " (scroll position \(after), was \(before))"
+  }
   return ScrollOutcome(
     direction: direction, pages: pages, area: areaName, before: before, after: after,
-    changed: changed)
+    changed: changed, error: stopped)
 }
 
 package struct ScreenshotOutcome: Encodable, Sendable {

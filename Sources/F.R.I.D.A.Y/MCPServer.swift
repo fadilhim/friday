@@ -238,8 +238,10 @@ private struct MCPServer {
       ])
 
     case "friday_act":
-      try rejectUnknownKeys(arguments, allowed: ["pid", "window", "step"], tool: name)
+      try rejectUnknownKeys(
+        arguments, allowed: ["pid", "window", "step", "foreground"], tool: name)
       let target = try parseTarget(arguments)
+      let foreground = try parseForeground(arguments)
       guard let step = arguments["step"] else {
         throw MCPArgumentError(message: "friday_act requires step")
       }
@@ -249,11 +251,14 @@ private struct MCPServer {
         "pid": target.pid,
         "window": target.window,
         "step": step,
+        "foreground": foreground,
       ])
 
     case "friday_batch":
-      try rejectUnknownKeys(arguments, allowed: ["pid", "window", "steps"], tool: name)
+      try rejectUnknownKeys(
+        arguments, allowed: ["pid", "window", "steps", "foreground"], tool: name)
       let target = try parseTarget(arguments)
+      let foreground = try parseForeground(arguments)
       guard let steps = arguments["steps"] as? [Any], !steps.isEmpty else {
         throw MCPArgumentError(message: "friday_batch requires a non-empty steps array")
       }
@@ -265,6 +270,7 @@ private struct MCPServer {
         "pid": target.pid,
         "window": target.window,
         "steps": steps,
+        "foreground": foreground,
       ])
 
     case "friday_scroll":
@@ -320,6 +326,14 @@ private struct MCPServer {
       throw MCPArgumentError(message: "window must be a non-empty string")
     }
     return (pid, window)
+  }
+
+  private func parseForeground(_ arguments: [String: Any]) throws -> Bool {
+    guard let value = arguments["foreground"] else { return false }
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+      throw MCPArgumentError(message: "foreground must be a boolean")
+    }
+    return number.boolValue
   }
 
   private func validateStep(_ value: Any, context: String) throws {
@@ -615,6 +629,14 @@ private func mcpStepSchema() -> [String: Any] {
   ]
 }
 
+private func mcpForegroundSchema() -> [String: Any] {
+  [
+    "type": "boolean",
+    "description":
+      "Allow steps that could interrupt the user (select, pressing a pop-up or menu button, and focus or typing in the frontmost app). Defaults to false. Ask the user before setting it.",
+  ]
+}
+
 private func mcpToolDefinitions() -> [[String: Any]] {
   let targetProperties = mcpTargetProperties()
   func targetSchema(extra: [String: Any] = [:], requiredExtra: [String] = []) -> [String: Any] {
@@ -646,23 +668,26 @@ private func mcpToolDefinitions() -> [[String: Any]] {
     [
       "name": "friday_act",
       "description":
-        "Run one accessibility step in one exact window. Fails closed when a target is missing, duplicated or changed.",
+        "Run one accessibility step in one exact window. Fails closed when a target is missing, duplicated or changed. Steps that could interrupt the user are refused; ask them before retrying with foreground.",
       "inputSchema": targetSchema(
         extra: [
-          "step": mcpStepSchema()
+          "step": mcpStepSchema(),
+          "foreground": mcpForegroundSchema(),
         ],
         requiredExtra: ["step"]),
     ],
     [
       "name": "friday_batch",
-      "description": "Run steps sequentially in one exact window, stopping at the first failure.",
+      "description":
+        "Run steps sequentially in one exact window, stopping at the first failure. Steps that could interrupt the user are refused; ask them before retrying with foreground.",
       "inputSchema": targetSchema(
         extra: [
           "steps": [
             "type": "array",
             "minItems": 1,
             "items": mcpStepSchema(),
-          ]
+          ],
+          "foreground": mcpForegroundSchema(),
         ],
         requiredExtra: ["steps"]),
     ],

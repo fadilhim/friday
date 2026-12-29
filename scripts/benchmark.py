@@ -115,7 +115,8 @@ def native_checks(fixture: Fixture, directory: Path) -> None:
         step("expect", "checkbox", "Subscribe to offers", checked=True),
         step("select", "popupbutton", "Plan", value="Pro"),
         step("press", "button", "Increment"),
-        flags=("--audit", str(audit)),
+        # select could interrupt a user, and this fixture is in front.
+        flags=("--audit", str(audit), "--foreground"),
     )
     done = fixture.wait(
         lambda s: s["native"]["email"] == "case@example.invalid"
@@ -194,6 +195,7 @@ def web_checks(fixture: Fixture) -> None:
         step("set", "textfield", "Email", value="web@example.invalid"),
         step("press", "checkbox", "Subscribe to offers"),
         step("press", "button", "Increment"),
+        flags=("--foreground",),
     )
     done = fixture.wait(
         lambda s: s["web"]["email"] == "web@example.invalid"
@@ -202,7 +204,7 @@ def web_checks(fixture: Fixture) -> None:
     )
     check("web set and press applied once", code == 0 and done, (out, fixture.state()["web"]))
 
-    code, out = batch(fixture, WEB, step("select", "popupbutton", "Country", value="Japan"))
+    code, out = batch(fixture, WEB, step("select", "popupbutton", "Country", value="Japan"), flags=("--foreground",))
     check("web select verified", code == 0 and fixture.wait(lambda s: s["web"]["country"] == "Japan"), out)
 
     code, out = batch(fixture, WEB, step("press", "button", "Duplicate action"))

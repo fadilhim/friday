@@ -120,3 +120,84 @@ private func failure(_ body: () throws -> Data) -> String {
     failure { try execute(request("batch", steps: [press]), policy: policy) }
       .contains("cannot open audit log"))
 }
+
+@Test func backgroundModeRefusesOnlyWhatCouldInterruptTheUser() {
+  func refused(_ action: InterruptingAction, front: Bool, foreground: Bool = false) -> Bool {
+    interruptionRefusal(action, targetIsFrontmost: front, foreground: foreground) != nil
+  }
+  for action in [InterruptingAction.select, .menuPress] {
+    #expect(refused(action, front: false) && refused(action, front: true))
+  }
+  for action in [InterruptingAction.focus, .typedSet] {
+    #expect(refused(action, front: true) && !refused(action, front: false))
+  }
+  for action in [InterruptingAction.select, .menuPress, .focus, .typedSet] {
+    #expect(!refused(action, front: true, foreground: true))
+  }
+  for role in ["AXPopUpButton", "AXMenuButton"] {
+    #expect(InterruptingAction(pressingRole: role) == .menuPress)
+  }
+  for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXTabGroup", "AXComboBox"] {
+    #expect(InterruptingAction(pressingRole: role) == nil)
+  }
+  func message(_ action: InterruptingAction) -> String {
+    interruptionRefusal(action, targetIsFrontmost: true, foreground: false)?.description ?? ""
+  }
+  #expect(message(.menuPress).contains("changed nothing"))
+  #expect(message(.typedSet).contains("direct write was attempted"))
+  #expect(!message(.typedSet).contains("changed nothing"))
+}
+
+@Test func onlyAnActionThatMayHaveReachedTheAppIsReportedAsPossiblyRun() {
+  func note(_ failure: String?, dispatched: Bool = true) -> String {
+    cameForwardNote(failure: failure, dispatched: dispatched)
+  }
+  #expect(note(nil).hasSuffix("the step ran, so do not resend it"))
+  #expect(note("press failed").contains("may have run, so inspect the window"))
+  #expect(!note("target not found", dispatched: false).contains("may have run"))
+  for refusal in ["refused, this step could interrupt the user", "refusing to write"] {
+    #expect(!note(refusal).contains("may have run"))
+  }
+}
+
+@Test func typingStopsOnLostFocusOrAnAppComingForward() {
+  func stops(focused: Bool, front: Bool, foreground: Bool) -> Bool {
+    typingStop(fieldFocused: focused, targetIsFrontmost: front, foreground: foreground) != nil
+  }
+  #expect(!stops(focused: true, front: false, foreground: false))
+  #expect(stops(focused: true, front: true, foreground: false))
+  #expect(!stops(focused: true, front: true, foreground: true))
+  #expect(stops(focused: false, front: false, foreground: true))
+}
+
+@Test func onlyTheTargetMovingToTheFrontCounts() {
+  #expect(targetCameForward(wasFrontmost: false, isFrontmost: true))
+  // Another app coming forward, or the target already being there, is the user.
+  #expect(!targetCameForward(wasFrontmost: false, isFrontmost: false))
+  #expect(!targetCameForward(wasFrontmost: true, isFrontmost: true))
+  #expect(!targetCameForward(wasFrontmost: true, isFrontmost: false))
+}
+
+@Test func selectIsRefusedBeforeAnyStepUnlessForeground() throws {
+  let select = Step(op: "select", role: "popupbutton", label: "Plan", value: "Pro")
+  let open = try ExecutionPolicy(arguments: unrestrictedDryRun, defaultReadOnly: false)
+  var batch = request("batch", steps: [press, select])
+  #expect(failure { try execute(batch, policy: open) }.contains("could interrupt the user"))
+  batch.foreground = true
+  #expect(failure { try execute(batch, policy: open) }.isEmpty)
+  // Foreground is consent to interrupt, never a policy grant.
+  let readOnly = try ExecutionPolicy(arguments: [])
+  #expect(failure { try execute(batch, policy: readOnly) }.contains("read-only"))
+}
+
+@Test func missingWindowSaysWhy() {
+  func message(locked: Bool = false, hidden: Bool = false, offScreen: Bool = false) -> String {
+    windowNotFoundMessage(
+      title: "T", pid: 1, available: [], screenLocked: locked, appHidden: hidden,
+      offScreen: offScreen)
+  }
+  #expect(message(locked: true, hidden: true).hasPrefix("screen is locked"))
+  #expect(message(hidden: true, offScreen: true).hasSuffix("the app is hidden"))
+  #expect(message(offScreen: true).contains("another Space"))
+  #expect(message() == #"window not found: "T" for pid 1"#)
+}

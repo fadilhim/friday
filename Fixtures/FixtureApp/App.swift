@@ -12,6 +12,8 @@ enum NativeKey {
 struct FixtureOptions {
   let mode: FixtureMode
   let statePath: String
+  /// Never activate, and open windows behind everything else.
+  let background: Bool
 
   var launchesNative: Bool { mode == .native || mode == .both }
   var launchesWeb: Bool { mode == .web || mode == .both }
@@ -21,9 +23,15 @@ struct FixtureOptions {
     var statePath =
       ProcessInfo.processInfo.environment["FRIDAY_FIXTURE_STATE"]
       ?? "/tmp/friday-fixture-state-\(getpid()).json"
+    var background = false
     var index = 0
     while index < arguments.count {
       let argument = arguments[index]
+      if argument == "--background" {
+        background = true
+        index += 1
+        continue
+      }
       guard index + 1 < arguments.count else {
         FileHandle.standardError.write(Data("missing value for \(argument)\n".utf8))
         return nil
@@ -44,7 +52,7 @@ struct FixtureOptions {
       }
       index += 2
     }
-    return FixtureOptions(mode: mode, statePath: statePath)
+    return FixtureOptions(mode: mode, statePath: statePath, background: background)
   }
 }
 
@@ -80,10 +88,13 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
       primaryController = NativeWindowController(
         title: primaryTitle, stateKey: .primary, delegate: self)
       otherController = NativeWindowController(title: otherTitle, stateKey: .other, delegate: self)
+      primaryController.map { show($0.window) }
+      otherController.map { show($0.window) }
     }
     if options.launchesWeb {
       let controller = WebWindowController(title: webTitle, delegate: self)
       webController = controller
+      show(controller.window)
       store.mutate { snapshot in
         snapshot.web?.windowNumber = controller.window.windowNumber
       }
@@ -93,7 +104,19 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
     RunLoop.main.add(timer, forMode: .common)
     pollTimer = timer
     syncAllNative()
-    NSApp.activate(ignoringOtherApps: true)
+    activate()
+  }
+
+  private func show(_ window: NSWindow) {
+    if options.background {
+      window.orderBack(nil)
+    } else {
+      window.makeKeyAndOrderFront(nil)
+    }
+  }
+
+  private func activate() {
+    if !options.background { NSApp.activate(ignoringOtherApps: true) }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -225,7 +248,8 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
     case .primary: primaryController = replacement
     case .other: otherController = replacement
     }
-    NSApp.activate(ignoringOtherApps: true)
+    show(replacement.window)
+    activate()
     syncNative(key)
   }
 

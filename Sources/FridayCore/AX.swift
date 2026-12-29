@@ -282,7 +282,12 @@ package func resolveTargetWhenReady(in window: AXUIElement, role: String, label:
 /// Sets a text field value, falling back to focus + selected-text replacement for web fields.
 /// WebKit can accept AXValue without applying it, so the result is read back and verified.
 /// Returns the attribute that actually changed the field.
-package func setValue(_ target: Target, window: ResolvedWindow, value: String) throws -> String {
+///
+/// The direct write needs no focus. The fallbacks are refused in the frontmost app unless
+/// `foreground`, and stop as soon as the field loses focus.
+package func setValue(
+  _ target: Target, window: ResolvedWindow, value: String, foreground: Bool
+) throws -> String {
   let element = target.element
   guard !isSecure(element) else {
     throw CLIError("refusing to write a secure text field")
@@ -300,6 +305,12 @@ package func setValue(_ target: Target, window: ResolvedWindow, value: String) t
     throw CLIError("AXValue wrote an unexpected value to \"\(target.label)\"")
   }
 
+  if let refusal = interruptionRefusal(
+    .typedSet, targetIsFrontmost: isFrontmost(window.pid), foreground: foreground)
+  {
+    throw refusal
+  }
+
   // Fallbacks insert at the selection, so focus and a full selection must be verified first.
   // Web content only takes focus in the app's main window; this does not activate the app.
   _ = AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
@@ -312,6 +323,17 @@ package func setValue(_ target: Target, window: ResolvedWindow, value: String) t
     throw CLIError("cannot select existing text in \"\(target.label)\" before typing")
   }
 
+  func checkBeforeTyping() throws {
+    let stop = typingStop(
+      fieldFocused: isFocused(element, window: window),
+      targetIsFrontmost: !foreground && isFrontmost(window.pid), foreground: foreground)
+    if let stop {
+      throw CLIError(
+        "stopped typing into \"\(target.label)\": \(stop); the text may be partly written")
+    }
+  }
+
+  try checkBeforeTyping()
   _ = AXUIElementSetAttributeValue(
     element, kAXSelectedTextAttribute as CFString, value as CFString)
   let afterSelectionWrite = observedValue(element)
@@ -325,7 +347,7 @@ package func setValue(_ target: Target, window: ResolvedWindow, value: String) t
   else {
     throw CLIError("focus or selection changed before typing into \"\(target.label)\"")
   }
-  typeIntoPid(window.pid, value)
+  try typeIntoPid(window.pid, value, beforeEach: checkBeforeTyping)
   let deadline = Date().addingTimeInterval(1)
   while Date() < deadline {
     if observedValue(element) == value { return "keyboard" }
@@ -372,16 +394,20 @@ func selectAllText(_ element: AXUIElement) -> Bool {
 }
 
 /// Posts key events straight to the target process, so focus never leaves the current app.
-/// Used only after the field has been focused through AX.
-func typeIntoPid(_ pid: pid_t, _ text: String) {
-  let source = CGEventSource(stateID: .combinedSessionState)
+/// Used only after the field has been focused through AX. `beforeEach` runs before every
+/// character and throws to stop. The private source and empty flags keep modifiers the user
+/// is holding out of the events.
+func typeIntoPid(_ pid: pid_t, _ text: String, beforeEach: () throws -> Void) rethrows {
+  let source = CGEventSource(stateID: .privateState)
   for character in text {
+    try beforeEach()
     let units = Array(String(character).utf16)
     for isDown in [true, false] {
       guard
         let event = CGEvent(
           keyboardEventSource: source, virtualKey: 0, keyDown: isDown)
       else { continue }
+      event.flags = []
       event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
       event.postToPid(pid)
     }

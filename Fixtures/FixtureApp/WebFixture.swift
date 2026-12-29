@@ -134,7 +134,6 @@ final class WebWindowController: NSObject, WKNavigationDelegate, WKScriptMessage
     super.init()
     configuration.userContentController.add(self, name: "fixture")
     webView.navigationDelegate = self
-    window.makeKeyAndOrderFront(nil)
     webView.loadHTMLString(fixtureHTML, baseURL: nil)
   }
 
