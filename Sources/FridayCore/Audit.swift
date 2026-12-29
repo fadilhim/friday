@@ -98,6 +98,10 @@ final class AuditLog {
       close(fd)
       throw CLIError("audit log must be a regular file: \(expanded)")
     }
+    guard info.st_nlink == 1 else {
+      close(fd)
+      throw CLIError("audit log must have a single link: \(expanded)")
+    }
     guard info.st_uid == geteuid() else {
       close(fd)
       throw CLIError("audit log is not owned by the current user: \(expanded)")

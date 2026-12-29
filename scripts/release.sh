@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 : "${VERSION:?set VERSION, e.g. 1.0.0}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be x.y.z" >&2; exit 2; }
 : "${SIGN_IDENTITY:?set SIGN_IDENTITY to a Developer ID Application identity}"
 : "${NOTARY_PROFILE:?set NOTARY_PROFILE to a notarytool keychain profile}"
 [[ "${CONFIRM:-}" == "release" ]] || { echo "set CONFIRM=release to sign and notarize" >&2; exit 2; }
@@ -30,7 +31,9 @@ codesign --verify --strict dist/friday
 ZIP="dist/friday-$VERSION-macos-universal.zip"
 rm -rf dist/package
 mkdir dist/package
-cp -R dist/friday extension dist/package/
+cp dist/friday dist/package/
+# Only ship extension files from the checked commit, never ignored local files.
+git archive HEAD extension | tar -xf - -C dist/package
 ditto -c -k dist/package "$ZIP"
 # A bare executable cannot be stapled; Gatekeeper checks the ticket online.
 RESULT="$(xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait)"

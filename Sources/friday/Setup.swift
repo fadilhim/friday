@@ -520,20 +520,12 @@ private func setupReadJSONObject(at url: URL) throws -> [String: Any]? {
 
 private func setupWriteJSON(_ object: [String: Any], to url: URL) throws {
   let manager = FileManager.default
-  let existingPermissions = (try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions]
   try manager.createDirectory(
     at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
   var data = try JSONSerialization.data(
     withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
   data.append(0x0A)
-  do {
-    try data.write(to: url, options: [.atomic])
-  } catch {
-    throw CLIError("cannot write \(url.path): \(error)")
-  }
-  if let existingPermissions {
-    try? manager.setAttributes([.posixPermissions: existingPermissions], ofItemAtPath: url.path)
-  }
+  try writePrivateFile(data, to: url)
 }
 
 private func setupWriteText(_ text: String, to url: URL) throws {

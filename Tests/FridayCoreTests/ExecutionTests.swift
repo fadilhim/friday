@@ -73,6 +73,29 @@ private func failure(_ body: () throws -> Data) -> String {
   #expect(json.contains(#""dryRun":true"#) && json.contains(#""completed":0"#))
 }
 
+@Test func privateOutputReplacesOnlyTheRequestedDirectoryEntry() throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let original = directory.appendingPathComponent("original")
+  let output = directory.appendingPathComponent("output.png")
+  try Data("original".utf8).write(to: original)
+  try FileManager.default.createSymbolicLink(at: output, withDestinationURL: original)
+  try writePrivateFile(Data("private".utf8), to: output)
+  let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+  #expect(attributes[.posixPermissions] as? Int == 0o600)
+  #expect(try Data(contentsOf: original) == Data("original".utf8))
+  #expect(try Data(contentsOf: output) == Data("private".utf8))
+}
+
+@Test func auditRequiresASingleLink() throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let log = directory.appendingPathComponent("audit.jsonl")
+  try Data().write(to: log)
+  try FileManager.default.linkItem(at: log, to: directory.appendingPathComponent("other"))
+  #expect(throws: CLIError.self) { try AuditLog(path: log.path) }
+}
+
 @Test func auditIsOwnerOnlyAndHoldsNoRequestContent() throws {
   let directory = try temporaryDirectory()
   defer { try? FileManager.default.removeItem(at: directory) }

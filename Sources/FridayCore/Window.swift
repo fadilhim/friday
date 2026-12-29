@@ -332,13 +332,15 @@ package func captureWindow(_ resolved: ResolvedWindow, to path: String) throws -
   guard url.pathExtension.lowercased() == "png" else {
     throw CLIError("--out must end in .png", code: 2)
   }
+  let png = NSMutableData()
   guard
-    let destination = CGImageDestinationCreateWithURL(
-      url as CFURL, UTType.png.identifier as CFString, 1, nil)
+    let destination = CGImageDestinationCreateWithData(
+      png as CFMutableData, UTType.png.identifier as CFString, 1, nil)
   else { throw CLIError("cannot write \(url.path)") }
   CGImageDestinationAddImage(destination, image, nil)
   guard CGImageDestinationFinalize(destination) else { throw CLIError("cannot write \(url.path)") }
-  let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+  try writePrivateFile(png as Data, to: url)
+  let bytes = png.length
   return ScreenshotOutcome(
     path: url.path, window: resolved.title, windowNumber: number, width: image.width,
     height: image.height, bytes: bytes)
