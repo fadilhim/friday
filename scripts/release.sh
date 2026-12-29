@@ -30,7 +30,7 @@ codesign --verify --strict dist/friday
 ZIP="dist/friday-$VERSION-macos-universal.zip"
 rm -rf dist/package
 mkdir dist/package
-cp -R dist/F.R.I.D.A.Y extension dist/package/
+cp -R dist/friday extension dist/package/
 ditto -c -k dist/package "$ZIP"
 # A bare executable cannot be stapled; Gatekeeper checks the ticket online.
 RESULT="$(xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait)"

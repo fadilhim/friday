@@ -7,11 +7,10 @@ description: Drive one macOS app window through the friday CLI or its MCP server
 
 Window-scoped macOS accessibility driver. One SwiftPM executable, no daemon, no model.
 
-Build the release binary before use:
+Check the installed CLI before use:
 
 ```sh
-swift build -c release
-.build/release/friday --help
+friday --help
 ```
 
 ## Workflow
