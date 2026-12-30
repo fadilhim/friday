@@ -23,7 +23,7 @@ func runNativeHost() -> Never {
     if let data = try? JSONSerialization.data(withJSONObject: ["error": message]) {
       try? writeFrame(STDOUT_FILENO, data, limit: browserRequestLimit)
     }
-    FileHandle.standardError.write(Data("F.R.I.D.A.Y host: \(message)\n".utf8))
+    logToStandardError("host: \(message)")
     exit(1)
   }
 }
@@ -67,12 +67,22 @@ private final class NativeHost: @unchecked Sendable {
       throw CLIError("cannot listen on \(path): \(String(cString: strerror(errno)))")
     }
     Thread.detachNewThread { [self] in
+      var lastFailure: Int32 = 0
       while true {
         let client = accept(server, nil, nil)
         if client < 0 {
+          let failure = errno
+          if failure == EINTR { continue }
+          // Logged once per streak; the retry below runs ten times a second.
+          if failure != lastFailure {
+            logToStandardError(
+              "host: cannot accept connections: \(String(cString: strerror(failure)))")
+          }
+          lastFailure = failure
           usleep(100_000)
           continue
         }
+        lastFailure = 0
         Thread.detachNewThread { [self] in serve(client) }
       }
     }
@@ -95,12 +105,35 @@ private final class NativeHost: @unchecked Sendable {
     var user: uid_t = 0
     var group: gid_t = 0
     guard getpeereid(client, &user, &group) == 0, user == geteuid() else { return }
-    guard
-      let data = try? readFrame(
-        client, limit: browserRequestLimit, deadline: Date().addingTimeInterval(5)),
-      var request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    let data: Data
+    do {
+      guard
+        let frame = try readFrame(
+          client, limit: browserRequestLimit, deadline: Date().addingTimeInterval(5))
+      else { return }
+      data = frame
+    } catch {
+      logToStandardError("host: cannot read a client request: \(error)")
+      return
+    }
+    guard var request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       let clientID = request["id"] as? Int
-    else { return }
+    else {
+      logToStandardError("host: ignored a malformed client request")
+      return
+    }
+
+    func reply(_ response: [String: Any]) {
+      var response = response
+      response["id"] = clientID
+      do {
+        try writeFrame(
+          client, try JSONSerialization.data(withJSONObject: response),
+          limit: browserResponseLimit)
+      } catch {
+        logToStandardError("host: cannot reply to a client: \(error)")
+      }
+    }
 
     // Ids from different clients can collide, so Chrome sees the host's own.
     let waiter = Waiter()
@@ -116,15 +149,23 @@ private final class NativeHost: @unchecked Sendable {
     }
 
     request["id"] = id
-    guard let forwarded = try? JSONSerialization.data(withJSONObject: request) else { return }
-    output.lock()
-    let sent: Void? = try? writeFrame(STDOUT_FILENO, forwarded, limit: browserRequestLimit)
-    output.unlock()
-    guard sent != nil, waiter.done.wait(timeout: .now() + 35) == .success,
-      var response = waiter.response
-    else { return }
-    response["id"] = clientID
-    guard let reply = try? JSONSerialization.data(withJSONObject: response) else { return }
-    try? writeFrame(client, reply, limit: browserResponseLimit)
+    do {
+      let forwarded = try JSONSerialization.data(withJSONObject: request)
+      output.lock()
+      defer { output.unlock() }
+      try writeFrame(STDOUT_FILENO, forwarded, limit: browserRequestLimit)
+    } catch {
+      reply(["ok": false, "error": "cannot forward the request to Chrome: \(error)"])
+      return
+    }
+    guard waiter.done.wait(timeout: .now() + 35) == .success, let response = waiter.response else {
+      reply([
+        "ok": false,
+        "error": "Chrome did not answer in time; the action may or may not have happened. "
+          + "Check the page before trying again.",
+      ])
+      return
+    }
+    reply(response)
   }
 }
