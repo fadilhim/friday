@@ -35,9 +35,9 @@ func failure<T>(_ body: () throws -> T) -> String {
 
 @Test func policyDefaultsAndWriteOptIn() throws {
   let server = try ExecutionPolicy(arguments: [])
-  #expect(server.readOnly && !server.allowsScreenshots && server.maxActions == 20)
+  #expect(server.writeAccess == .readOnly && !server.allowsScreenshots && server.maxActions == 20)
   let cli = try ExecutionPolicy(arguments: [], defaultReadOnly: false)
-  #expect(cli.writeAccess == .unrestricted && cli.actionsUnlimited)
+  #expect(cli.writeAccess == .unrestricted && cli.maxActions == .max)
   #expect(throws: CLIError.self) { try ExecutionPolicy(arguments: ["--write"]) }
   let writer = try ExecutionPolicy(arguments: ["--write", "--allow-bundle", "a.b"])
   #expect(writer.allowsWrites(forBundle: "a.b"))

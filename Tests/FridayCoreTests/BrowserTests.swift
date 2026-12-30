@@ -26,7 +26,7 @@ import Testing
     #expect(policy.allowsWrites)
     #expect(!policy.allowsWrites(forBundle: "a.b") && !policy.allowsWrites(forBundle: nil))
   }
-  #expect(try ExecutionPolicy(arguments: flags).readOnly)
+  #expect(try ExecutionPolicy(arguments: flags).writeAccess == .readOnly)
 }
 
 @Test func blockedSitesAreCanonicalHostNames() throws {
@@ -53,7 +53,7 @@ import Testing
   for flags in [["--allow-all-sites"], ["--block-site", "paypal.com"]] {
     let cli = try ExecutionPolicy(arguments: flags, defaultReadOnly: false)
     #expect(!cli.allowsWrites(forBundle: "a.b") && !cli.allowsWrites(forBundle: nil))
-    #expect(try ExecutionPolicy(arguments: flags).readOnly)
+    #expect(try ExecutionPolicy(arguments: flags).writeAccess == .readOnly)
   }
   let writer = try ExecutionPolicy(arguments: ["--write", "--allow-all-sites"])
   #expect(writer.allowsWrites && !writer.allowsWrites(forBundle: "a.b"))
