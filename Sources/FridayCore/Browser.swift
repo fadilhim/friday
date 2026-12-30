@@ -233,6 +233,9 @@ package func executeBrowser(_ request: BrowserRequest, policy: ExecutionPolicy) 
     }
 
     let dryRun = policy.dryRun && (acts || request.op == .screenshot)
+    if dryRun, request.op == .navigate, let url = request.url {
+      try requireAllowedDestination(url, policy: policy)
+    }
     let result =
       dryRun
       ? ["dryRun": true, "op": op]
