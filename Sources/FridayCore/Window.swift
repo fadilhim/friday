@@ -38,24 +38,40 @@ func windowNumber(_ window: AXUIElement, pid: pid_t) -> Int? {
   let title = windowTitle(window)
   let frame = windowFrame(window)
   // On-screen windows first: a closed window can linger off screen with the same frame.
-  for options: CGWindowListOption in [.optionOnScreenOnly, .optionAll] {
-    guard
-      let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
-    else { continue }
-    let owned = list.filter {
+  let lists = [CGWindowListOption.optionOnScreenOnly, .optionAll].map { options in
+    (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []).filter {
       ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
         && ($0[kCGWindowLayer as String] as? Int) == 0
     }
-    let sameTitle = owned.filter { ($0[kCGWindowName as String] as? String) == title }
-    let sameFrame = owned.filter { entry in
-      guard let frame, let bounds = entry[kCGWindowBounds as String] as? [String: Any],
-        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-      else { return false }
-      return abs(rect.origin.x - frame.origin.x) < 1 && abs(rect.origin.y - frame.origin.y) < 1
-        && abs(rect.width - frame.width) < 1 && abs(rect.height - frame.height) < 1
-    }
-    for matches in [sameFrame, title.isEmpty ? [] : sameTitle] where matches.count == 1 {
-      return matches[0][kCGWindowNumber as String] as? Int
+  }
+  return matchingWindowNumber(title: title, frame: frame, in: lists)
+}
+
+/// Picks the one CoreGraphics window that fits, trying the strongest evidence first across all
+/// `lists`. A window with a different title never matches, whatever its frame. A missing title
+/// is not a conflict: CoreGraphics omits titles without Screen Recording permission.
+func matchingWindowNumber(title: String, frame: CGRect?, in lists: [[[String: Any]]]) -> Int? {
+  func name(_ entry: [String: Any]) -> String {
+    (entry[kCGWindowName as String] as? String ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  func hasFrame(_ entry: [String: Any]) -> Bool {
+    guard let frame, let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+      let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+    else { return false }
+    return abs(rect.origin.x - frame.origin.x) < 1 && abs(rect.origin.y - frame.origin.y) < 1
+      && abs(rect.width - frame.width) < 1 && abs(rect.height - frame.height) < 1
+  }
+  let evidence: [([String: Any]) -> Bool] = [
+    { !title.isEmpty && name($0) == title && hasFrame($0) },
+    { !title.isEmpty && name($0) == title },
+    { name($0).isEmpty && hasFrame($0) },
+  ]
+  for fits in evidence {
+    for list in lists {
+      let matches = list.filter(fits)
+      if matches.isEmpty { continue }
+      return matches.count == 1 ? matches[0][kCGWindowNumber as String] as? Int : nil
     }
   }
   return nil
@@ -190,6 +206,7 @@ private func scrollAreaCandidates(in window: AXUIElement) throws -> [AXUIElement
 
 private func scrollAreaLabel(_ area: AXUIElement) -> String {
   if let text = label(of: area) { return text }
+  if isSecure(area) { return "(unnamed)" }
   for child in (attribute(area, axChildrenAttribute) as? [AXUIElement]) ?? [] {
     if normalizedRole(role(of: child)) == "AXScrollArea", let text = label(of: child) {
       return text
@@ -202,8 +219,9 @@ private func scrollAreaLabel(_ area: AXUIElement) -> String {
 /// Prefers the vertical scrollbar value because it is readable and verifiable.
 ///
 /// Unless `foreground`, page actions stop once an app that started behind comes to the front,
-/// and the outcome carries the partial position and an `error`. `willAct` runs after the
-/// lookup, before anything is written.
+/// and the outcome carries the partial position and an `error`. A page action that fails after
+/// the area moved is reported the same way. `willAct` runs after the lookup, before anything
+/// is written.
 package func scrollWindow(
   _ resolved: ResolvedWindow, direction: String, pages: Double, label wantedLabel: String?,
   foreground: Bool, willAct: () -> Void = {}
@@ -270,10 +288,10 @@ package func scrollWindow(
   var actionNames: CFArray?
   let actionError = AXUIElementCopyActionNames(area, &actionNames)
   let actions = actionError == .success ? (actionNames as? [String]) ?? [] : []
+  let count = Int(pages.rounded(.up))
   var performed = 0
   var stopped: String?
   if actions.contains(action) {
-    let count = Int(pages.rounded(.up))
     for sent in 0..<count {
       if cameForwardAfterStep(resolved.pid, wasFrontmost: wasFrontmost) {
         stopped =
@@ -281,7 +299,8 @@ package func scrollWindow(
           + "\(count) page actions; the rest were not sent"
         break
       }
-      if AXUIElementPerformAction(area, action as CFString) == .success { performed += 1 }
+      guard AXUIElementPerformAction(area, action as CFString) == .success else { break }
+      performed += 1
     }
     Thread.sleep(forTimeInterval: 0.05)
   }
@@ -290,6 +309,11 @@ package func scrollWindow(
     if let before, let after { return abs(after - before) > 0.0001 }
     return performed > 0
   }()
+  if stopped == nil, changed, performed < count {
+    stopped =
+      "incomplete scroll: \(performed) of \(count) page actions succeeded and the rest were "
+      + "not confirmed; inspect the window before scrolling again"
+  }
   // A batch step reports only the error, so the position goes into it as well.
   if let message = stopped, let before, let after {
     stopped = message + " (scroll position \(after), was \(before))"
@@ -309,12 +333,35 @@ package struct ScreenshotOutcome: Encodable, Sendable {
   package var dryRun: Bool? = nil
 }
 
+/// Validates a screenshot path without writing. Dry runs use it too, so both reject the same paths.
+func screenshotOutputURL(_ path: String) throws -> URL {
+  let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+  let directory = url.deletingLastPathComponent()
+  var isDirectory: ObjCBool = false
+  guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory) else {
+    throw CLIError("output directory does not exist: \(directory.path)", code: 2)
+  }
+  guard isDirectory.boolValue else {
+    throw CLIError("output directory is not a directory: \(directory.path)", code: 2)
+  }
+  guard url.pathExtension.lowercased() == "png" else {
+    throw CLIError("--out must end in .png", code: 2)
+  }
+  if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+    isDirectory.boolValue
+  {
+    throw CLIError("--out is a directory: \(url.path)", code: 2)
+  }
+  return url
+}
+
 /// Captures only the resolved window. There is deliberately no full-screen mode.
 package func captureWindow(_ resolved: ResolvedWindow, to path: String) throws -> ScreenshotOutcome
 {
   guard CGPreflightScreenCaptureAccess() else {
     throw CLIError("Screen Recording permission is not granted for this process", code: 3)
   }
+  let url = try screenshotOutputURL(path)
   guard let number = resolved.number else {
     throw CLIError("window \"\(resolved.title)\" has no window number")
   }
@@ -323,14 +370,6 @@ package func captureWindow(_ resolved: ResolvedWindow, to path: String) throws -
       .null, .optionIncludingWindow, CGWindowID(number), [.boundsIgnoreFraming])
   else {
     throw CLIError("could not capture window \(number)")
-  }
-  let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-  let directory = url.deletingLastPathComponent()
-  guard FileManager.default.fileExists(atPath: directory.path) else {
-    throw CLIError("output directory does not exist: \(directory.path)", code: 2)
-  }
-  guard url.pathExtension.lowercased() == "png" else {
-    throw CLIError("--out must end in .png", code: 2)
   }
   let png = NSMutableData()
   guard
