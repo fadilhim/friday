@@ -23,7 +23,8 @@ private func temporaryDirectory() throws -> URL {
   return url
 }
 
-private func failure(_ body: () throws -> Data) -> String {
+/// The error description, or an empty string when `body` succeeds.
+func failure<T>(_ body: () throws -> T) -> String {
   do {
     _ = try body()
     return ""
@@ -108,16 +109,31 @@ private func failure(_ body: () throws -> Data) -> String {
   secret.path = "/secretpath"
   _ = try execute(secret, policy: policy)
   secret.steps = [Step(op: "secretop")]
-  _ = failure { try execute(secret, policy: policy) }
+  #expect(failure { try execute(secret, policy: policy) }.contains("unknown op"))
   secret.op = "secretcommand"
-  _ = failure { try execute(secret, policy: policy) }
+  #expect(failure { try execute(secret, policy: policy) }.contains("unknown op"))
   let log = try AuditLog(path: path)
   try log.append(AuditEvent(event: .error, error: CLIError("target not found (hunter2)")))
 
   let text = try String(contentsOfFile: path, encoding: .utf8)
   #expect(!text.contains("secret") && !text.contains("hunter2"))
-  #expect(text.contains(#""error":"invalid-request""#))
-  #expect(text.contains(#""error":"target-not-found""#))
+  struct Record: Decodable, Equatable {
+    let event: String
+    var op: String?
+    var error: String?
+  }
+  let records = try text.split(separator: "\n").map {
+    try JSONDecoder().decode(Record.self, from: Data($0.utf8))
+  }
+  #expect(
+    records == [
+      Record(event: "request", op: "batch"), Record(event: "result", op: "batch"),
+      Record(event: "request", op: "batch"),
+      Record(event: "error", op: "batch", error: "invalid-request"),
+      // An unknown command name is request content, so it is left out.
+      Record(event: "request"), Record(event: "error", error: "invalid-request"),
+      Record(event: "error", error: "target-not-found"),
+    ])
   let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
   #expect(mode == 0o600)
 }

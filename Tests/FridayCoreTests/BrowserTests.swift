@@ -63,17 +63,48 @@ import Testing
   #expect(throws: CLIError.self) { try ExecutionPolicy(arguments: ["--allow-all-sites=yes"]) }
 }
 
-@Test func framesRoundTripAndRejectOversizedOrTruncatedMessages() throws {
-  var ends: [Int32] = [0, 0]
-  #expect(pipe(&ends) == 0)
-  defer { close(ends[0]) }
-  try writeFrame(ends[1], Data("hello".utf8), limit: 16)
-  #expect(throws: CLIError.self) { try writeFrame(ends[1], Data(count: 17), limit: 16) }
-  #expect(try readFrame(ends[0], limit: 16) == Data("hello".utf8))
-  #expect(throws: CLIError.self) {
-    try readFrame(ends[0], limit: 16, deadline: Date().addingTimeInterval(0.05))
+/// Runs `body` with a pipe whose ends are always closed. `body` may close the writer early.
+private func withPipe(_ body: (_ reader: Int32, _ writer: FileHandle) throws -> Void) throws {
+  var ends: [Int32] = [-1, -1]
+  try #require(pipe(&ends) == 0)
+  let reader = FileHandle(fileDescriptor: ends[0], closeOnDealloc: true)
+  let writer = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
+  defer {
+    try? reader.close()
+    try? writer.close()
   }
-  try writeFrame(ends[1], Data("toolong".utf8), limit: 16)
-  close(ends[1])
-  #expect(throws: CLIError.self) { try readFrame(ends[0], limit: 4) }
+  try body(ends[0], writer)
+}
+
+@Test func framesRoundTripAndRejectOversizedMessages() throws {
+  try withPipe { reader, writer in
+    let descriptor = writer.fileDescriptor
+    try writeFrame(descriptor, Data("hello".utf8), limit: 16)
+    #expect(
+      failure { try writeFrame(descriptor, Data(count: 17), limit: 16) }.contains("out of bounds"))
+    #expect(try readFrame(reader, limit: 16) == Data("hello".utf8))
+    // The rejected frame wrote nothing, so the pipe is empty.
+    #expect(
+      failure { try readFrame(reader, limit: 16, deadline: Date().addingTimeInterval(0.05)) }
+        .contains("timed out"))
+    try writeFrame(descriptor, Data("toolong".utf8), limit: 16)
+    #expect(failure { try readFrame(reader, limit: 4) }.contains("out of bounds"))
+  }
+}
+
+@Test func onlyAStreamEndingBetweenFramesIsACleanEnd() throws {
+  let frame = withUnsafeBytes(of: UInt32(5)) { Data($0) } + Data("hello".utf8)
+  // Cut inside the header, right after it, and inside the payload.
+  for length in [2, 4, 7] {
+    try withPipe { reader, writer in
+      try writer.write(contentsOf: frame.prefix(length))
+      try writer.close()
+      #expect(
+        failure { try readFrame(reader, limit: 16) }.contains("mid-message"), "\(length) bytes")
+    }
+  }
+  try withPipe { reader, writer in
+    try writer.close()
+    #expect(try readFrame(reader, limit: 16) == nil)
+  }
 }
