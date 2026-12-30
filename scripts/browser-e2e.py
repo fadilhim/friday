@@ -12,9 +12,11 @@ Chrome ignores --load-extension, so pass a Chrome for Testing binary:
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -236,8 +238,12 @@ class Browser:
         if session:
             message["sessionId"] = session
         os.write(self.writer, json.dumps(message).encode() + b"\0")
+        deadline = time.monotonic() + 30
         while True:
             while b"\0" not in self.buffer:
+                remaining = max(0, deadline - time.monotonic())
+                if not select.select([self.reader], [], [], remaining)[0]:
+                    raise TimeoutError(f"Chrome did not answer {method}")
                 chunk = os.read(self.reader, 65536)
                 if not chunk:
                     raise RuntimeError("Chrome closed the DevTools pipe")
@@ -260,6 +266,13 @@ class Browser:
             None,
         )
 
+    def evaluate(self, session: str, expression: str, **options: object) -> object:
+        """Fails on a JavaScript exception, which would otherwise read as None."""
+        params = {"expression": expression, "awaitPromise": True, "returnByValue": True, **options}
+        reply = self.call("Runtime.evaluate", params, session)
+        assert "exceptionDetails" not in reply, reply
+        return reply["result"].get("value")
+
     def in_extension(self, expression: str) -> object:
         """Evaluates in the service worker, to look at tabs the way Chrome sees them."""
         target = self.worker()
@@ -267,14 +280,9 @@ class Browser:
         session = self.call(
             "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
         )["sessionId"]
-        reply = self.call(
-            "Runtime.evaluate",
-            {"expression": expression, "awaitPromise": True, "returnByValue": True},
-            session,
-        )
+        value = self.evaluate(session, expression)
         self.call("Target.detachFromTarget", {"sessionId": session})
-        assert "exceptionDetails" not in reply, reply
-        return reply["result"].get("value")
+        return value
 
     def intercept_mouse(self, event: str, body: str) -> None:
         """Replace only the next matching dispatch, to force a race around a click."""
@@ -296,12 +304,14 @@ class Browser:
         try:
             os.killpg(self.process.pid, signal.SIGTERM)
             self.process.wait(timeout=10)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            pass  # Already gone; macOS reports a group of exited processes as EPERM.
         except subprocess.TimeoutExpired:
             os.killpg(self.process.pid, signal.SIGKILL)
-        os.close(self.writer)
-        os.close(self.reader)
+            self.process.wait(timeout=10)
+        finally:
+            os.close(self.writer)
+            os.close(self.reader)
 
 
 class Friday:
@@ -362,7 +372,9 @@ def raw_request(home: Path, **request: object) -> dict:
 def wait_for_host(environment: dict[str, str]) -> dict:
     deadline = time.monotonic() + 30
     while True:
-        output = subprocess.check_output([find_binary(), "setup", "doctor"], env=environment)
+        output = subprocess.check_output(
+            [find_binary(), "setup", "doctor"], env=environment, timeout=30
+        )
         doctor = json.loads(output)["browser"]
         if doctor["hostReachable"]:
             return doctor
@@ -626,28 +638,26 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     time.sleep(1)
     before = attaches()
     popup = friday.ok("click", tabId=tab, ref=fresh("button", "Open by script"))["openedTabId"]
-    chrome.call(
-        "Runtime.evaluate",
-        {"expression": "window.open('/popup?users'); 1", "userGesture": True},
-        session,
-    )
+    assert chrome.evaluate(session, "!!window.open('/popup?users')", userGesture=True)
     other_tab = chrome.in_extension(
         f"chrome.tabs.create({{url: '{allowed}/popup', active: false, openerTabId: {tab}}})"
         ".then((t) => t.id)"
     )
     time.sleep(1)
+    users_popups = chrome.in_extension(
+        "chrome.tabs.query({}).then((tabs) =>"
+        " tabs.filter((t) => t.url.endsWith('?users')).map((t) => t.id))"
+    )
+    assert len(users_popups) == 1, f"the user's page opened {users_popups}"
     assert owned() == {tab, popup}, friday.ok("tabs")
     assert attaches()[len(before) :] == [popup], (attaches(), popup, other_tab)
-    friday.refused("read", "not a Friday tab", tabId=other_tab)
+    for tab_id in (*users_popups, other_tab):
+        friday.refused("read", "not a Friday tab", tabId=tab_id)
     friday.refused("close", "not a Friday tab", tabId=users_tab)
     friday.ok("close", tabId=popup)
     # With a Friday tab in front, Chrome itself can put the user's new tab into the group. It is
     # still off limits; the user closes it here, or the group would rightly stay.
-    chrome.in_extension(
-        "chrome.tabs.query({}).then((tabs) => chrome.tabs.remove(tabs"
-        f".filter((t) => t.url.endsWith('?users') || t.id === {other_tab}).map((t) => t.id)))"
-        ".then(() => true)"
-    )
+    chrome.in_extension(f"chrome.tabs.remove({[*users_popups, other_tab]}).then(() => true)")
     chrome.in_extension(f"chrome.tabs.update({users_tab}, {{active: true}}).then(() => true)")
     passed("a window.open tab is adopted; tabs Friday did not open are never attached or listed")
 
@@ -764,15 +774,13 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     stop_worker()
     time.sleep(2)
     assert not chrome.worker(), "something else woke the service worker"
-    chrome.call(
-        "Runtime.evaluate",
-        {"expression": "window.open('/popup?woken'); 1", "userGesture": True},
-        session,
-    )
+    assert chrome.evaluate(session, "!!window.open('/popup?woken')", userGesture=True)
     wait_for_tabs(2, 10)
     time.sleep(1)
     ids = {t["tabId"] for t in friday.ok("tabs")["tabs"]}
-    assert len({tab_info(t)["groupId"] for t in ids}) == 1, "the restarted worker made a second group"
+    groups = {tab_info(t)["groupId"] for t in ids}
+    assert len(groups) == 1, "the restarted worker made a second group"
+    assert groups.isdisjoint({-1, users_group}), f"not in Friday's own group: {groups}"
     assert "popup page" in friday.ok("read", tabId=tab)["snapshot"]
     passed("a popup event wakes a stopped service worker and the new tab is still adopted")
 
@@ -1016,11 +1024,7 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     session = chrome.call(
         "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
     )["sessionId"]
-    frames = chrome.call(
-        "Runtime.evaluate",
-        {"expression": "document.querySelectorAll('iframe').length", "returnByValue": True},
-        session,
-    )["result"]["value"]
+    frames = chrome.evaluate(session, "document.querySelectorAll('iframe').length")
     assert frames == 1 and users not in chrome.in_extension("touched"), (frames, users)
     passed("the noisy frame in a tab Friday does not own is left alone and nothing runs there")
 
@@ -1042,12 +1046,8 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
             "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
         )["sessionId"]
 
-    def evaluate(session: str, expression: str) -> object:
-        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
-        return chrome.call("Runtime.evaluate", params, session)["result"].get("value")
-
     def frames_are_left(session: str) -> bool:
-        return evaluate(
+        return chrome.evaluate(
             session,
             "new Promise((done) => { const f = document.createElement('iframe');"
             " f.src = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/x';"
@@ -1056,14 +1056,16 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
 
     def restore(session: str) -> None:
         """Goes back to a page that must come out of the back/forward cache."""
-        evaluate(session, "window.restored = null; history.back(); 1")
+        chrome.evaluate(session, "window.restored = null; history.back(); 1")
         time.sleep(1.5)
-        assert evaluate(session, "window.restored") is True, "not a back/forward cache restore"
+        assert chrome.evaluate(session, "window.restored") is True, "not a back/forward cache restore"
 
     first, away = f"{allowed}/form?noise=none&a", f"{allowed}/popup?noise=none&b"
     tab = friday.ok("navigate", url=first)["tabId"]
     session = page_session(first)
-    evaluate(session, "addEventListener('pageshow', (e) => (window.restored = e.persisted)); 1")
+    chrome.evaluate(
+        session, "addEventListener('pageshow', (e) => (window.restored = e.persisted)); 1"
+    )
     friday.ok("navigate", tabId=tab, url=away)
     restore(session)
     assert not frames_are_left(session), "a restored Friday tab is not guarded"
@@ -1080,8 +1082,10 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
         """(() => {
           const gate = new Promise((open) => (globalThis.openGate = open));
           const attach = chrome.debugger.attach;
+          globalThis.attached = [];
           chrome.debugger.attach = async (target, version) => {
             await gate;
+            attached.push(target.tabId);
             return attach(target, version);
           };
           globalThis.commanded = [];
@@ -1099,6 +1103,7 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     friday.refused("close", "no longer owns", tabId=popup)
     time.sleep(1)
     assert chrome.in_extension(f"chrome.tabs.get({popup}).then(() => true, () => false)")
+    assert popup in chrome.in_extension("attached"), "the popup's attach was never pending"
     assert popup not in chrome.in_extension("commanded"), "a released tab was set up"
     assert session_of(tab) == "detached" and session_of(popup) == "detached"
     assert friday.ok("tabs")["tabs"] == []
@@ -1111,14 +1116,15 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
             chrome.tabs.create = create;
             const tab = await create(options);
             chrome.debugger.onDetach.dispatch({ tabId: tab.id }, "canceled_by_user");
-            commanded.length = 0;
+            attached.length = commanded.length = 0;
             return tab;
           };
           return true;
         })()"""
     )
     friday.refused("navigate", "no longer owns", url=f"{allowed}/form?noise=none&creating")
-    assert chrome.in_extension("commanded") == [], "a tab created during a cancel was used"
+    used = chrome.in_extension("[...attached, ...commanded]")
+    assert used == [], "a tab created during a cancel was used"
     assert friday.ok("tabs")["tabs"] == []
     passed("a cancel while navigate creates its tab stops before attaching")
 
@@ -1126,12 +1132,13 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     tab = friday.ok("navigate", url=url)["tabId"]
     # A frame detach and a cancel that arrive together.
     chrome.in_extension(
-        f"chrome.debugger.detach({{tabId: {tab}}}).then(() => {{"
+        f"chrome.debugger.detach({{tabId: {tab}}}).then(() => {{ attached.length = 0;"
         f" chrome.debugger.onDetach.dispatch({{tabId: {tab}}}, 'target_closed');"
         f" {cancel(tab)}; }})"
     )
     time.sleep(1.5)
-    assert session_of(tab) == "detached", "attached again after a cancel"
+    assert tab not in chrome.in_extension("attached"), "attached again after a cancel"
+    assert session_of(tab) == "detached"
     friday.refused("read", "not a Friday tab", tabId=tab)
     assert frames_are_left(page_session(url)), "frames are still removed after the cancel"
     passed("a cancel that races a frame detach releases the tab, stops the guard, no re-attach")
@@ -1147,10 +1154,11 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     """)
     friday.refused("click", "may have happened", tabId=tab, ref=fresh(tab, "link", "Open popup"))
     press = chrome.in_extension("press")
-    evaluate(session, "addEventListener('click', e => window.userClick = e, true)")
+    chrome.evaluate(session, "addEventListener('click', e => window.userClick = e, true)")
     chrome.call("Input.dispatchMouseEvent", press, session)
     chrome.call("Input.dispatchMouseEvent", {**press, "type": "mouseReleased", "buttons": 0}, session)
-    assert evaluate(session, "userClick.isTrusted && !userClick.defaultPrevented"), "user click blocked"
+    allowed_click = chrome.evaluate(session, "userClick.isTrusted && !userClick.defaultPrevented")
+    assert allowed_click, "user click blocked"
     assert not friday.ok("tabs")["tabs"]
 
     url = f"{allowed}/form?noise=none&late-cancel"
@@ -1163,7 +1171,8 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     """)
     error = friday.refused("click", "no longer owns", tabId=tab, ref=button)
     assert "may have happened" in error, error
-    assert evaluate(page_session(url), "document.getElementById('tally').textContent") == "clicks=1"
+    tally = chrome.evaluate(page_session(url), "document.getElementById('tally').textContent")
+    assert tally == "clicks=1", tally
     passed("a cancel right after the click reports that it may have happened")
 
 
@@ -1171,8 +1180,16 @@ def main() -> None:
     chrome_binary = os.environ.get("CHROME_BIN")
     if not chrome_binary or not Path(chrome_binary).is_file():
         sys.exit("set CHROME_BIN to a Chrome for Testing binary (see the top of this script)")
-    # Under /tmp so the socket path stays within the Unix socket limit.
-    base = Path(tempfile.mkdtemp(prefix="friday-e2e-", dir="/tmp"))
+    # Runs every cleanup, newest first, even when setup or another cleanup fails.
+    with contextlib.ExitStack() as cleanup:
+        # Under /tmp so the socket path stays within the Unix socket limit.
+        base = Path(tempfile.mkdtemp(prefix="friday-e2e-", dir="/tmp"))
+        cleanup.callback(shutil.rmtree, base, ignore_errors=True)
+        run_all(base, chrome_binary, cleanup)
+    print("browser e2e passed")
+
+
+def run_all(base: Path, chrome_binary: str, cleanup: contextlib.ExitStack) -> None:
     home, profile = base / "home", base / "profile"
     home.mkdir()
     environment = {**os.environ, "HOME": str(home)}
@@ -1195,7 +1212,7 @@ def main() -> None:
     allowed = serve(routes, redirects, hits)
 
     # Chrome looks for user-level host manifests inside a custom user data dir.
-    subprocess.check_output([find_binary(), "setup", "browser"], env=environment)
+    subprocess.check_output([find_binary(), "setup", "browser"], env=environment, timeout=30)
     name = "com.padollabs.friday.json"
     noisy_profile = base / "noisy-profile"
     for directory in (profile, noisy_profile):
@@ -1206,13 +1223,12 @@ def main() -> None:
         )
 
     audit = base / "audit.jsonl"
-    chrome = friday = rules = None
-    try:
-        chrome = Browser(chrome_binary, profile, environment)
+    with contextlib.closing(Browser(chrome_binary, profile, environment)) as chrome:
         friday = Friday(
             ["--write", "--allow-screenshot", "--allow-site", allowed, "--audit", str(audit)],
             environment,
         )
+        cleanup.callback(friday.client.close)
         context = {"home": home, "environment": environment, "audit": audit}
         run(chrome, friday, allowed, other, context)
         rules_audit = base / "rules-audit.jsonl"
@@ -1226,6 +1242,7 @@ def main() -> None:
             ],
             environment,
         )
+        cleanup.callback(rules.client.close)
         run_rules(rules, allowed, other, rules_audit)
         # A normal quit closes the host's stdin; killing the process group would kill the host too.
         chrome.call("Browser.close")
@@ -1235,20 +1252,12 @@ def main() -> None:
             assert time.monotonic() < deadline, "the host did not exit with Chrome"
             time.sleep(0.2)
         passed("the host exits and removes its socket when Chrome quits")
-        chrome.close()
 
-        write_noisy_extension(base / "noisy")
-        chrome = Browser(chrome_binary, noisy_profile, environment, (base / "noisy",))
+    write_noisy_extension(base / "noisy")
+    noisy = Browser(chrome_binary, noisy_profile, environment, (base / "noisy",))
+    with contextlib.closing(noisy) as chrome:
         wait_for_host(environment)
         run_noisy(chrome, friday, allowed, hits)
-        print("browser e2e passed")
-    finally:
-        for server in (friday, rules):
-            if server:
-                server.client.close()
-        if chrome:
-            chrome.close()
-        shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":
