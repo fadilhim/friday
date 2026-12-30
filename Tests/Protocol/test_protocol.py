@@ -43,8 +43,7 @@ def find_binary() -> Path:
 
 class MCPClient:
     def __init__(self, arguments: list[str] | None = None, environment: dict[str, str] | None = None):
-        self.binary = find_binary()
-        command = [str(self.binary), "mcp"] + (arguments or [])
+        command = [str(find_binary()), "mcp"] + (arguments or [])
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -271,7 +270,6 @@ class MCPTests(unittest.TestCase):
             )
             self.assertEqual(response["error"]["code"], -32602, name)
 
-        # It reaches the engine, and does not get past the read-only default.
         denied = client.request(
             9,
             "tools/call",
