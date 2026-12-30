@@ -255,6 +255,15 @@ class Browser:
                     raise RuntimeError(f"{method}: {reply['error']}")
                 return reply["result"]
 
+    def attach(self, target_id: str) -> str:
+        params = {"targetId": target_id, "flatten": True}
+        return self.call("Target.attachToTarget", params)["sessionId"]
+
+    def attach_page(self, url: str) -> str:
+        """The test's own session with the page at `url`, which outlives Friday's."""
+        targets = self.call("Target.getTargets")["targetInfos"]
+        return self.attach(next(t["targetId"] for t in targets if t["url"] == url))
+
     def worker(self) -> dict | None:
         targets = self.call("Target.getTargets", {"filter": [{}]})["targetInfos"]
         return next(
@@ -277,9 +286,7 @@ class Browser:
         """Evaluates in the service worker, to look at tabs the way Chrome sees them."""
         target = self.worker()
         assert target, "extension service worker is not running"
-        session = self.call(
-            "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
-        )["sessionId"]
+        session = self.attach(target["targetId"])
         value = self.evaluate(session, expression)
         self.call("Target.detachFromTarget", {"sessionId": session})
         return value
@@ -342,6 +349,9 @@ class Friday:
         success, value = self.call(tool, arguments)
         assert success, f"{tool} {arguments}: {value}"
         return value
+
+    def tab_ids(self) -> set[int]:
+        return {t["tabId"] for t in self.ok("tabs")["tabs"]}
 
     def refused(self, tool: str, because: str, **arguments: object) -> str:
         success, value = self.call(tool, arguments)
@@ -433,7 +443,6 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     def fresh(role: str, name: str) -> str:
         return ref(friday.ok("read", tabId=tab), role, name)
 
-    snapshot = friday.ok("read", tabId=tab)
     for role, name, value in [
         ("textbox", "Email", "e2e@example.invalid"),
         ("textbox", "Note", "a\nnote"),
@@ -518,7 +527,7 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         "chrome.tabs.create({url: 'about:blank', active: false}).then(async (tab) => {"
         f" await chrome.tabs.group({{tabIds: tab.id, groupId: {ours}}}); return tab.id; }})"
     )
-    assert {t["tabId"] for t in friday.ok("tabs")["tabs"]} == {tab, popup}
+    assert friday.tab_ids() == {tab, popup}
     friday.refused("read", "not a Friday tab", tabId=dragged)
     friday.refused("close", "not a Friday tab", tabId=dragged)
     chrome.in_extension(f"chrome.tabs.remove({dragged}).then(() => true)")
@@ -592,23 +601,21 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     def attaches() -> list[int]:
         return chrome.in_extension("attached")
 
-    def owned() -> set[int]:
-        return {t["tabId"] for t in friday.ok("tabs")["tabs"]}
-
     # A native Command-click keeps the tab inactive but raises Chrome's window on macOS.
     chrome.in_extension(
         "globalThis.nativePopups = []; chrome.webNavigation.onCreatedNavigationTarget"
         f".addListener(e => {{ if (e.sourceTabId === {tab}) nativePopups.push(e.tabId); }}); true"
     )
     canceled = friday.ok("click", tabId=tab, ref=fresh("link", "Canceled popup"))
-    assert "openedTabId" not in canceled and owned() == {tab}, canceled
+    assert "openedTabId" not in canceled and friday.tab_ids() == {tab}, canceled
     denied = friday.refused("click", "policy denies", tabId=tab, ref=fresh("link", "Denied popup"))
     assert "link ran" in friday.ok("read", tabId=tab)["snapshot"] and "may have happened" in denied, denied
     for name, path in [("Open popup", "/popup"), ("Quiet popup", "/popup?quiet"),
                        ("Capture popup", "/popup?capture")]:
         popup = friday.ok("click", tabId=tab, ref=fresh("link", name))["openedTabId"]
         time.sleep(1)
-        assert owned() == {tab, popup} and attaches().count(popup) == 1, (owned(), attaches())
+        assert friday.tab_ids() == {tab, popup}, name
+        assert attaches().count(popup) == 1, (popup, attaches())
         assert chrome.active_tab() == users_tab, f"{name} was activated"
         assert not chrome.in_extension("nativePopups"), "native link navigation raises Chrome"
         page = friday.ok("read", tabId=popup)
@@ -626,15 +633,13 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         return result;
     """)
     routed = friday.ok("click", tabId=tab, ref=fresh("link", "Router"))
-    assert routed["url"] == f"{allowed}/popup?router" and owned() == {tab}, routed
+    assert routed["url"] == f"{allowed}/popup?router" and friday.tab_ids() == {tab}, routed
     friday.ok("navigate", tabId=tab, url=f"{allowed}/form")
     passed("target=_blank links honor cancellation and stay in the background across both event phases")
 
     # A user's page opens windows of its own, and a tab claims a Friday tab as its opener.
     target = chrome.call("Target.createTarget", {"url": f"{allowed}/popup", "background": True})
-    session = chrome.call(
-        "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
-    )["sessionId"]
+    session = chrome.attach(target["targetId"])
     time.sleep(1)
     before = attaches()
     popup = friday.ok("click", tabId=tab, ref=fresh("button", "Open by script"))["openedTabId"]
@@ -649,7 +654,7 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         " tabs.filter((t) => t.url.endsWith('?users')).map((t) => t.id))"
     )
     assert len(users_popups) == 1, f"the user's page opened {users_popups}"
-    assert owned() == {tab, popup}, friday.ok("tabs")
+    assert friday.tab_ids() == {tab, popup}, friday.ok("tabs")
     assert attaches()[len(before) :] == [popup], (attaches(), popup, other_tab)
     for tab_id in (*users_popups, other_tab):
         friday.refused("read", "not a Friday tab", tabId=tab_id)
@@ -669,7 +674,7 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
         deadline=int(time.time() * 1000) - 1000,
     )
     assert not expired["ok"] and "expired" in expired["error"], expired
-    assert owned() == {tab}
+    assert friday.tab_ids() == {tab}
     passed("an expired close does nothing")
 
     # The document changes to a disallowed one just before its title is read.
@@ -700,7 +705,7 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     friday.refused("navigate", "policy denies", url=f"{other}/secret")
     error = friday.refused("navigate", "policy denies", url=f"{allowed}/redirect")
     assert "SECRET" not in error and other not in error
-    assert [t["tabId"] for t in friday.ok("tabs")["tabs"]] == [tab]
+    assert friday.tab_ids() == {tab}
     passed("a redirect to another port is refused and its new tab is closed")
 
     result = friday.ok("click", tabId=tab, ref=fresh("link", "Leave"))
@@ -730,9 +735,7 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     passed("a second host fails clearly and leaves the live socket alone")
 
     control = chrome.call("Target.createTarget", {"url": "about:blank", "background": True})
-    control_session = chrome.call(
-        "Target.attachToTarget", {"targetId": control["targetId"], "flatten": True}
-    )["sessionId"]
+    control_session = chrome.attach(control["targetId"])
     chrome.call("ServiceWorker.enable", {}, control_session)
 
     def stop_worker() -> None:
@@ -763,21 +766,14 @@ def run(chrome: Browser, friday: Friday, allowed: str, other: str, context: dict
     passed(f"an idle service worker is reconnected by the alarm ({elapsed:.0f}s)")
 
     # Still nothing attached: the worker stays down until the popup event wakes it.
-    target = next(
-        t
-        for t in chrome.call("Target.getTargets")["targetInfos"]
-        if t["url"] == f"{allowed}/popup?restart"
-    )
-    session = chrome.call(
-        "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
-    )["sessionId"]
+    session = chrome.attach_page(f"{allowed}/popup?restart")
     stop_worker()
     time.sleep(2)
     assert not chrome.worker(), "something else woke the service worker"
     assert chrome.evaluate(session, "!!window.open('/popup?woken')", userGesture=True)
     wait_for_tabs(2, 10)
     time.sleep(1)
-    ids = {t["tabId"] for t in friday.ok("tabs")["tabs"]}
+    ids = friday.tab_ids()
     groups = {tab_info(t)["groupId"] for t in ids}
     assert len(groups) == 1, "the restarted worker made a second group"
     assert groups.isdisjoint({-1, users_group}), f"not in Friday's own group: {groups}"
@@ -817,10 +813,7 @@ def run_rules(friday: Friday, allowed: str, other: str, audit: Path) -> None:
     port = other.rsplit(":", 1)[1]
     blocked = f"http://blocked.localhost:{port}"
 
-    def open_tabs() -> set[int]:
-        return {t["tabId"] for t in friday.ok("tabs")["tabs"]}
-
-    before = open_tabs()
+    before = friday.tab_ids()
     tab = friday.ok("navigate", url=f"{allowed}/links")["tabId"]
     assert friday.ok("navigate", tabId=tab, url=f"{other}/secret")["title"] == "SECRET-TITLE"
     lookalike = f"http://notblocked.localhost:{port}/secret"
@@ -836,7 +829,7 @@ def run_rules(friday: Friday, allowed: str, other: str, audit: Path) -> None:
         friday.refused("navigate", because, url=url)
     error = friday.refused("navigate", because, url=f"{allowed}/to-blocked")
     assert "SECRET" not in error and "://" not in error, error
-    assert open_tabs() == before | {tab}
+    assert friday.tab_ids() == before | {tab}
     passed("a blocked host and its subdomain are refused, directly and through a redirect")
 
     def link(name: str) -> str:
@@ -845,7 +838,7 @@ def run_rules(friday: Friday, allowed: str, other: str, audit: Path) -> None:
 
     friday.refused("click", because, tabId=tab, ref=link("Blocked popup"))
     time.sleep(1)
-    assert open_tabs() == before | {tab}
+    assert friday.tab_ids() == before | {tab}
     passed("a target=_blank link to a blocked subdomain is not opened")
 
     result = friday.ok("click", tabId=tab, ref=link("Blocked link"))
@@ -857,7 +850,7 @@ def run_rules(friday: Friday, allowed: str, other: str, audit: Path) -> None:
         assert "SECRET" not in error and "://" not in error, error
     friday.refused("navigate", because, tabId=tab, url=f"{allowed}/links")
     friday.ok("close", tabId=tab)
-    assert open_tabs() == before
+    assert friday.tab_ids() == before
     log = audit.read_text()
     assert "browser_click" in log and "localhost" not in log and "http" not in log, log
     passed("on a blocked page nothing is read or revealed, only close works")
@@ -991,9 +984,9 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
            f"field holds {typed!r}")
 
     # Extensions that put the frame back.
-    before = {t["tabId"] for t in friday.ok("tabs")["tabs"]}
+    before = friday.tab_ids()
     assert not blocked_or_ok("navigate", url=f"{allowed}/form?noise=fight")
-    assert {t["tabId"] for t in friday.ok("tabs")["tabs"]} == before
+    assert friday.tab_ids() == before
     assert not blocked_or_ok("navigate", tabId=tab, url=f"{allowed}/form?noise=fight&n=2")
     assert not blocked_or_ok("read", tabId=tab)
     friday.ok("close", tabId=tab)
@@ -1016,14 +1009,7 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
         ".then((t) => t.id)"
     )
     time.sleep(1.5)
-    target = next(
-        t
-        for t in chrome.call("Target.getTargets")["targetInfos"]
-        if t["url"].endswith("noise=start&users")
-    )
-    session = chrome.call(
-        "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
-    )["sessionId"]
+    session = chrome.attach_page(f"{allowed}/popup?noise=start&users")
     frames = chrome.evaluate(session, "document.querySelectorAll('iframe').length")
     assert frames == 1 and users not in chrome.in_extension("touched"), (frames, users)
     passed("the noisy frame in a tab Friday does not own is left alone and nothing runs there")
@@ -1037,14 +1023,6 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
             f"chrome.debugger.sendCommand({{tabId: {tab}}}, 'Page.getFrameTree')"
             ".then(() => 'attached', () => 'detached')"
         )
-
-    def page_session(url: str) -> str:
-        """The test's own view of a tab, which outlives Friday's."""
-        targets = chrome.call("Target.getTargets")["targetInfos"]
-        target = next(t for t in targets if t["url"] == url)
-        return chrome.call(
-            "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
-        )["sessionId"]
 
     def frames_are_left(session: str) -> bool:
         return chrome.evaluate(
@@ -1062,7 +1040,7 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
 
     first, away = f"{allowed}/form?noise=none&a", f"{allowed}/popup?noise=none&b"
     tab = friday.ok("navigate", url=first)["tabId"]
-    session = page_session(first)
+    session = chrome.attach_page(first)
     chrome.evaluate(
         session, "addEventListener('pageshow', (e) => (window.restored = e.persisted)); 1"
     )
@@ -1140,13 +1118,13 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     assert tab not in chrome.in_extension("attached"), "attached again after a cancel"
     assert session_of(tab) == "detached"
     friday.refused("read", "not a Friday tab", tabId=tab)
-    assert frames_are_left(page_session(url)), "frames are still removed after the cancel"
+    assert frames_are_left(chrome.attach_page(url)), "frames are still removed after the cancel"
     passed("a cancel that races a frame detach releases the tab, stops the guard, no re-attach")
 
     # Cancel with link interception armed, then Command-click as the user, not Friday.
     url = f"{allowed}/form?noise=none&before-press"
     tab = friday.ok("navigate", url=url)["tabId"]
-    session = page_session(url)
+    session = chrome.attach_page(url)
     chrome.intercept_mouse("mousePressed", """
         globalThis.press = params;
         chrome.debugger.onDetach.dispatch(target, 'canceled_by_user');
@@ -1171,7 +1149,7 @@ def run_noisy(chrome: Browser, friday: Friday, allowed: str, hits: list[str]) ->
     """)
     error = friday.refused("click", "no longer owns", tabId=tab, ref=button)
     assert "may have happened" in error, error
-    tally = chrome.evaluate(page_session(url), "document.getElementById('tally').textContent")
+    tally = chrome.evaluate(chrome.attach_page(url), "document.getElementById('tally').textContent")
     assert tally == "clicks=1", tally
     passed("a cancel right after the click reports that it may have happened")
 
