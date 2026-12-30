@@ -8,10 +8,15 @@ import Testing
   #expect(try siteOrigin("http://localhost:3000") == "http://localhost:3000")
   #expect(try siteOrigin("http://[::1]:80") == "http://[::1]")
   #expect(try siteOrigin("http://127.0.0.1:443") == "http://127.0.0.1:443")
+  // Chrome compresses IPv6 and never writes a dotted IPv4 tail.
+  #expect(try siteOrigin("http://[0:0:0::1]:3000") == "http://[::1]:3000")
+  #expect(try siteOrigin("http://[2001:DB8:0:0:1:0:0:1]") == "http://[2001:db8::1:0:0:1]")
+  #expect(try siteOrigin("http://[::ffff:127.0.0.1]") == "http://[::ffff:7f00:1]")
   for invalid in [
     "example.com", "https://*.example.com", "https://example.com/path", "https://a@example.com",
     "file:///tmp", "https://example.com?q", "https://example.com:0", "https://example.com:70000",
-    "https://exämple.com", "",
+    "https://exämple.com", "", "http://127.1", "http://010.0.0.1", "http://1.2.3.256",
+    "http://[::1", "http://[1:2]", "https://xn--a.com",
   ] {
     #expect(throws: CLIError.self, "\(invalid)") { try siteOrigin(invalid) }
   }
@@ -61,6 +66,26 @@ import Testing
     try ExecutionPolicy(arguments: ["--write", "--block-site", "paypal.com"])
   }
   #expect(throws: CLIError.self) { try ExecutionPolicy(arguments: ["--allow-all-sites=yes"]) }
+}
+
+@Test func dryRunNavigationAppliesTheSiteRules() throws {
+  func navigate(_ url: String, _ flags: [String]) throws -> String {
+    var request = BrowserRequest(op: .navigate)
+    request.url = url
+    let policy = try ExecutionPolicy(arguments: flags + ["--dry-run"])
+    return failure { try executeBrowser(request, policy: policy) }
+  }
+  let one = ["--allow-site", "https://example.com"]
+  #expect(try navigate("https://example.com/path?q=1", one).isEmpty)
+  #expect(try navigate("https://other.com/", one).contains("not in --allow-site"))
+  #expect(try navigate("http://example.com/", one).contains("not in --allow-site"))
+  #expect(try navigate("https://", one).contains("not a valid"))
+
+  let blocked = ["--allow-all-sites", "--block-site", "paypal.com"]
+  #expect(try navigate("https://notpaypal.com/", blocked).isEmpty)
+  for url in ["https://paypal.com/", "https://www.PayPal.com./pay"] {
+    #expect(try navigate(url, blocked).contains("blocked by --block-site"), "\(url)")
+  }
 }
 
 /// Runs `body` with a pipe whose ends are always closed. `body` may close the writer early.
