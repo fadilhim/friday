@@ -58,7 +58,6 @@ private struct MCPServer {
         if byte == 0x0A {
           if dropping {
             dropping = false
-            buffer.removeAll(keepingCapacity: true)
             sendError(id: NSNull(), code: -32600, message: "Request exceeds the message size limit")
             continue
           }
@@ -147,22 +146,18 @@ private struct MCPServer {
   }
 
   private mutating func handleRequest(id: Any, method: String, params: [String: Any]?) {
+    if !initialized, method == "tools/list" || method == "tools/call" {
+      sendError(id: id, code: -32002, message: "Server not initialized")
+      return
+    }
     switch method {
     case "initialize":
       handleInitialize(id: id, params: params)
     case "ping":
       sendResult(id: id, result: [String: Any]())
     case "tools/list":
-      guard initialized else {
-        sendError(id: id, code: -32002, message: "Server not initialized")
-        return
-      }
       sendResult(id: id, result: ["tools": mcpToolDefinitions()])
     case "tools/call":
-      guard initialized else {
-        sendError(id: id, code: -32002, message: "Server not initialized")
-        return
-      }
       do {
         let result = try callTool(params: params)
         sendResult(id: id, result: result)
@@ -223,7 +218,7 @@ private struct MCPServer {
     switch name {
     case "friday_apps":
       try rejectUnknownKeys(arguments, allowed: [], tool: name)
-      return executeApps()
+      return awaitEngine(["op": "apps"])
 
     case "friday_inspect":
       try rejectUnknownKeys(arguments, allowed: ["pid", "window"], tool: name)
@@ -274,30 +269,10 @@ private struct MCPServer {
       try rejectUnknownKeys(
         arguments, allowed: ["pid", "window", "direction", "pages", "label"], tool: name)
       let target = try parseTarget(arguments)
-      var payload: [String: Any] = [
-        "op": "scroll",
-        "pid": target.pid,
-        "window": target.window,
-      ]
-      if let directionValue = arguments["direction"] {
-        guard let direction = directionValue as? String, direction == "up" || direction == "down"
-        else {
-          throw MCPArgumentError(message: "friday_scroll direction must be \"up\" or \"down\"")
-        }
-        payload["direction"] = direction
-      }
-      if let pagesValue = arguments["pages"] {
-        guard let pages = numberValue(pagesValue), pages > 0, pages <= 20 else {
-          throw MCPArgumentError(message: "friday_scroll pages must be between 0 and 20")
-        }
-        payload["pages"] = pages
-      }
-      if let labelValue = arguments["label"] {
-        guard let label = labelValue as? String, !label.isEmpty else {
-          throw MCPArgumentError(message: "friday_scroll label must be a non-empty string")
-        }
-        payload["label"] = label
-      }
+      try validateScroll(arguments, context: name)
+      var payload = arguments
+      payload["op"] = "scroll"
+      payload["pid"] = target.pid
       return awaitEngine(payload)
 
     case "friday_screenshot":
@@ -333,6 +308,25 @@ private struct MCPServer {
     return foreground
   }
 
+  /// Checks the optional scroll fields shared by `friday_scroll` and the scroll step.
+  private func validateScroll(_ fields: [String: Any], context: String) throws {
+    if let value = fields["direction"] {
+      guard let direction = value as? String, direction == "up" || direction == "down" else {
+        throw MCPArgumentError(message: "\(context) direction must be \"up\" or \"down\"")
+      }
+    }
+    if let value = fields["pages"] {
+      guard let pages = numberValue(value), pages > 0, pages <= 20 else {
+        throw MCPArgumentError(message: "\(context) pages must be between 0 and 20")
+      }
+    }
+    if let value = fields["label"] {
+      guard let label = value as? String, !label.isEmpty else {
+        throw MCPArgumentError(message: "\(context) label must be a non-empty string")
+      }
+    }
+  }
+
   private func validateStep(_ value: Any, context: String) throws {
     guard let step = value as? [String: Any] else {
       throw MCPArgumentError(message: "\(context) must be an object")
@@ -346,51 +340,32 @@ private struct MCPServer {
         throw MCPArgumentError(message: "\(context) step \(op) does not accept \"\(key)\"")
       }
     }
-    func requireString(_ key: String, allowEmpty: Bool = false) throws -> String {
-      guard let value = step[key] as? String, allowEmpty || !value.isEmpty else {
-        throw MCPArgumentError(
-          message: "\(context) step \(op) requires a \(allowEmpty ? "" : "non-empty ")string \(key)"
-        )
+    func requireString(_ key: String) throws {
+      guard let value = step[key] as? String, !value.isEmpty else {
+        throw MCPArgumentError(message: "\(context) step \(op) requires a non-empty string \(key)")
       }
-      return value
     }
 
     switch op {
     case "press", "focus":
       try rejectExtra(["role", "label"])
-      _ = try requireString("role")
-      _ = try requireString("label")
+      try requireString("role")
+      try requireString("label")
     case "set":
       try rejectExtra(["role", "label", "value"])
-      _ = try requireString("role")
-      _ = try requireString("label")
-      guard let value = step["value"] as? String else {
+      try requireString("role")
+      try requireString("label")
+      // Unlike select, an empty value is valid: it clears the field.
+      guard step["value"] is String else {
         throw MCPArgumentError(message: "\(context) step set requires string value")
       }
-      _ = value
     case "scroll":
       try rejectExtra(["direction", "pages", "label"])
-      if let directionValue = step["direction"] {
-        guard let direction = directionValue as? String, direction == "up" || direction == "down"
-        else {
-          throw MCPArgumentError(
-            message: "\(context) step scroll direction must be \"up\" or \"down\"")
-        }
-      }
-      if let pagesValue = step["pages"] {
-        guard let pages = numberValue(pagesValue), pages > 0, pages <= 20 else {
-          throw MCPArgumentError(message: "\(context) step scroll pages must be between 0 and 20")
-        }
-      }
-      if let labelValue = step["label"] {
-        guard let label = labelValue as? String, !label.isEmpty else {
-          throw MCPArgumentError(message: "\(context) step scroll label must be a non-empty string")
-        }
-      }
+      try validateScroll(step, context: "\(context) step scroll")
     case "expect":
       try rejectExtra(["role", "label", "value", "checked", "enabled", "timeoutMs"])
-      _ = try requireString("role")
-      _ = try requireString("label")
+      try requireString("role")
+      try requireString("label")
       if let value = step["value"], !(value is String) {
         throw MCPArgumentError(message: "\(context) step expect value must be a string")
       }
@@ -407,16 +382,12 @@ private struct MCPServer {
       }
     case "select":
       try rejectExtra(["role", "label", "value"])
-      _ = try requireString("role")
-      _ = try requireString("label")
-      _ = try requireString("value")
+      try requireString("role")
+      try requireString("label")
+      try requireString("value")
     default:
       throw MCPArgumentError(message: "\(context) has unknown op \"\(op)\"")
     }
-  }
-
-  private func executeApps() -> [String: Any] {
-    awaitEngine(["op": "apps"])
   }
 
   private func runEngine(_ payload: [String: Any]) throws -> Data {
@@ -543,10 +514,7 @@ func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: S
 }
 
 func integerValue(_ value: Any) -> Int? {
-  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
-    return nil
-  }
-  return Int(exactly: number.doubleValue)
+  numberValue(value).flatMap { Int(exactly: $0) }
 }
 
 /// Accepts JSON true and false only. `as? Bool` would also accept the numbers 0 and 1.
