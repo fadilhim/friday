@@ -7,8 +7,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 xcrun swift-format lint --strict -r Sources Tests Fixtures Package.swift
-swift build -c release
-swift test
+swift test -c release
 FRIDAY_BIN="$PWD/.build/release/friday" python3 Tests/Protocol/test_protocol.py
 if command -v node >/dev/null; then
   for script in extension/*.js; do node --check "$script"; done

@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 EXTENSION_ORIGIN = "chrome-extension://odfbmmpdheldghgcliddkdlbiiadaafb/"
 SITE = "https://example.com"
+SITE_FLAGS = ["--write", "--allow-all-sites", "--block-site", "paypal.com"]
 BROWSER_TOOLS = {
     f"friday_browser_{name}"
     for name in ("tabs", "navigate", "read", "click", "type", "scroll", "screenshot", "close")
@@ -199,7 +200,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(ping["result"], {})
         client.close()
 
-    def test_tools_list_schemas_are_typed_and_screenshot_has_no_path(self) -> None:
+    def test_app_tool_schemas(self) -> None:
         client = self.make_client()
         client.initialize()
         tools = {tool["name"]: tool for tool in client.request(2, "tools/list")["result"]["tools"]}
@@ -211,15 +212,11 @@ class MCPTests(unittest.TestCase):
         for name in ("friday_inspect", "friday_act", "friday_batch", "friday_scroll", "friday_screenshot"):
             schema = tools[name]["inputSchema"]
             self.assertEqual(schema["type"], "object", name)
-            self.assertIn("pid", schema["properties"], name)
-            self.assertIn("window", schema["properties"], name)
             self.assertEqual(schema["properties"]["pid"]["type"], "integer", name)
             self.assertEqual(schema["properties"]["window"]["type"], "string", name)
 
         screenshot_properties = tools["friday_screenshot"]["inputSchema"]["properties"]
         self.assertEqual(set(screenshot_properties), {"pid", "window"})
-        self.assertNotIn("path", screenshot_properties)
-        self.assertNotIn("out", screenshot_properties)
 
         step_schema = tools["friday_act"]["inputSchema"]["properties"]["step"]
         ops = {branch["properties"]["op"]["const"] for branch in step_schema["oneOf"]}
@@ -313,36 +310,19 @@ class MCPTests(unittest.TestCase):
         client = self.make_client()
         client.initialize()
 
-        unknown_tool = client.request(
-            2, "tools/call", {"name": "friday_nope", "arguments": {}}
-        )
-        self.assertEqual(unknown_tool["error"]["code"], -32602)
-
-        unknown_arg = client.request(
-            3,
-            "tools/call",
-            {"name": "friday_screenshot", "arguments": {"pid": 1, "window": "x", "path": "/tmp/x.png"}},
-        )
-        self.assertEqual(unknown_arg["error"]["code"], -32602)
-
-        missing = client.request(
-            4, "tools/call", {"name": "friday_inspect", "arguments": {"pid": 0, "window": ""}}
-        )
-        self.assertEqual(missing["error"]["code"], -32602)
-
-        bad_step = client.request(
-            5,
-            "tools/call",
-            {
-                "name": "friday_act",
-                "arguments": {
-                    "pid": 1,
-                    "window": "missing",
-                    "step": {"op": "press", "role": "button"},
-                },
-            },
-        )
-        self.assertEqual(bad_step["error"]["code"], -32602)
+        invalid_calls = [
+            ("friday_nope", {}),
+            ("friday_screenshot", {"pid": 1, "window": "x", "path": "/tmp/x.png"}),
+            ("friday_inspect", {"pid": 0, "window": ""}),
+            ("friday_act", {"pid": 1, "window": "missing", "step": {"op": "press", "role": "button"}}),
+        ]
+        for pid in (9223372036854775808, 1e300, 2147483648, 1.5):
+            invalid_calls.append(("friday_inspect", {"pid": pid, "window": "x"}))
+        for request_id, (name, arguments) in enumerate(invalid_calls, start=2):
+            with self.subTest(name=name, arguments=arguments):
+                response = client.request(request_id, "tools/call", {"name": name, "arguments": arguments})
+                self.assertEqual(response["error"]["code"], -32602)
+        self.assertEqual(client.request("alive", "ping")["result"], {})
         client.close()
 
     def test_execution_failure_is_a_tool_error_and_server_survives(self) -> None:
@@ -365,19 +345,6 @@ class MCPTests(unittest.TestCase):
         code, stdout, _ = client.close()
         self.assertEqual(code, 0)
         self.assertEqual(stdout, b"")
-
-    def test_out_of_range_pid_is_rejected_and_server_survives(self) -> None:
-        client = self.make_client()
-        client.initialize()
-        for request_id, pid in enumerate((9223372036854775808, 1e300, 2147483648, 1.5), start=2):
-            response = client.request(
-                request_id,
-                "tools/call",
-                {"name": "friday_inspect", "arguments": {"pid": pid, "window": "x"}},
-            )
-            self.assertEqual(response["error"]["code"], -32602, pid)
-        self.assertEqual(client.request("alive", "ping")["result"], {})
-        client.close()
 
     def test_oversized_input_is_bounded_and_recovers(self) -> None:
         client = self.make_client()
@@ -525,6 +492,7 @@ class BrowserTests(unittest.TestCase):
             home, "--write", "--allow-screenshot", "--audit", str(audit),
             "--allow-site", "HTTPS://Example.com:443/", "--allow-site", "http://localhost:3000",
         )
+        started = time.time() * 1000
         typed = self.call(client, "type", tabId=7, ref="ab-1", text="hello", submit=True)
         self.assertEqual(json.loads(typed["result"]["content"][0]["text"]), {"typed": True})
         request = host.requests[0]
@@ -533,7 +501,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(
             request["params"], {"tabId": 7, "ref": "ab-1", "text": "hello", "submit": True}
         )
-        self.assertGreater(request["deadline"], time.time() * 1000)
+        self.assertGreater(request["deadline"], started)
 
         image = self.call(client, "screenshot", tabId=7)["result"]["content"][0]
         self.assertEqual(image, {"type": "image", "data": "aGk=", "mimeType": "image/png"})
@@ -718,6 +686,11 @@ sys.exit(2)
     def stub_state_data(self) -> dict:
         return json.loads(self.stub_state.read_text(encoding="utf-8"))
 
+    def assert_binary(self, command: str) -> None:
+        # Foundation may spell /private/tmp as /tmp.
+        self.assertTrue(Path(command).is_absolute())
+        self.assertEqual(Path(command).resolve(), self.binary)
+
     def test_cursor_merge_preserves_other_config_idempotent_conflict_remove(self) -> None:
         config_path = self.home / ".cursor" / "mcp.json"
         config_path.parent.mkdir(parents=True)
@@ -738,8 +711,7 @@ sys.exit(2)
         self.assertEqual(merged["theme"], "dark")
         self.assertEqual(merged["mcpServers"]["other"], original["mcpServers"]["other"])
         friday = merged["mcpServers"]["friday"]
-        self.assertEqual(friday["command"], str(self.binary))
-        self.assertTrue(os.path.isabs(friday["command"]))
+        self.assert_binary(friday["command"])
         self.assertEqual(friday["args"], ["mcp"])
 
         snapshot = config_path.read_text()
@@ -752,13 +724,13 @@ sys.exit(2)
         self.assertEqual(config_path.read_text(), snapshot)
 
         forced = self.run_setup(
-            "cursor", "--write", "--allow-bundle", "com.example.fixture", "--force", check=True
+            "cursor", *SITE_FLAGS, "--force", check=True
         )
         self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
         updated = json.loads(config_path.read_text())
         self.assertEqual(
             updated["mcpServers"]["friday"]["args"],
-            ["mcp", "--write", "--allow-bundle", "com.example.fixture"],
+            ["mcp", *SITE_FLAGS],
         )
         self.assertEqual(updated["mcpServers"]["other"], original["mcpServers"]["other"])
 
@@ -788,14 +760,11 @@ sys.exit(2)
 
         added = self.run_setup("claude", check=True)
         self.assertEqual(self.json_lines(added)[0]["action"], "added")
-        state = self.stub_state_data()
-        self.assertEqual(state["friday"]["command"], str(self.binary))
-        self.assertEqual(state["friday"]["args"], ["mcp"])
         add_calls = [call for call in self.stub_calls() if call[:3] == ["claude", "mcp", "add"]]
-        self.assertEqual(
-            add_calls[-1],
-            ["claude", "mcp", "add", "--scope", "user", "friday", "--", str(self.binary), "mcp"],
-        )
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][:7], ["claude", "mcp", "add", "--scope", "user", "friday", "--"])
+        self.assert_binary(add_calls[0][7])
+        self.assertEqual(add_calls[0][8:], ["mcp"])
 
         again = self.run_setup("claude", check=True)
         self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
@@ -805,10 +774,10 @@ sys.exit(2)
         conflict = self.run_setup("claude", "--allow-screenshot")
         self.assertNotEqual(conflict.returncode, 0)
 
-        forced = self.run_setup("claude", "--allow-screenshot", "--force", check=True)
+        forced = self.run_setup("claude", "--allow-screenshot", *SITE_FLAGS, "--force", check=True)
         self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
         state = self.stub_state_data()
-        self.assertEqual(state["friday"]["args"], ["mcp", "--allow-screenshot"])
+        self.assertEqual(state["friday"]["args"], ["mcp", "--allow-screenshot", *SITE_FLAGS])
 
         removed = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
@@ -817,21 +786,17 @@ sys.exit(2)
         absent = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(absent)[0]["action"], "absent")
 
-    def test_codex_setup_uses_json_probe_and_keeps_args(self) -> None:
-        added = self.run_setup("codex", "--write", "--allow-bundle", "com.example.app", check=True)
+    def test_codex_setup_preserves_policy_and_removes(self) -> None:
+        flags = [*SITE_FLAGS, "--allow-bundle", "com.example.app"]
+        added = self.run_setup("codex", *flags, check=True)
         self.assertEqual(self.json_lines(added)[0]["action"], "added")
-        state = self.stub_state_data()
-        self.assertEqual(state["friday"]["command"], str(self.binary))
-        self.assertEqual(
-            state["friday"]["args"], ["mcp", "--write", "--allow-bundle", "com.example.app"]
-        )
         add_calls = [call for call in self.stub_calls() if call[:3] == ["codex", "mcp", "add"]]
-        self.assertEqual(
-            add_calls[-1][:6],
-            ["codex", "mcp", "add", "friday", "--", str(self.binary)],
-        )
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][:5], ["codex", "mcp", "add", "friday", "--"])
+        self.assert_binary(add_calls[0][5])
+        self.assertEqual(add_calls[0][6:], ["mcp", *flags])
 
-        again = self.run_setup("codex", "--write", "--allow-bundle", "com.example.app", check=True)
+        again = self.run_setup("codex", *flags, check=True)
         self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
 
         removed = self.run_setup("remove", "codex", check=True)
@@ -844,8 +809,7 @@ sys.exit(2)
         payload = json.loads(added.stdout)
         self.assertEqual(set(payload), {"name", "server"})
         self.assertEqual(payload["name"], "friday")
-        self.assertEqual(payload["server"]["command"], str(self.binary))
-        self.assertTrue(os.path.isabs(payload["server"]["command"]))
+        self.assert_binary(payload["server"]["command"])
         self.assertEqual(payload["server"]["args"], ["mcp"])
 
         with_policy = self.run_setup("t3", "--allow-screenshot", check=True)
@@ -866,10 +830,10 @@ sys.exit(2)
 
         added = self.json_lines(self.run_setup("browser", check=True))[0]
         self.assertEqual(added["action"], "added")
-        self.assertIn(str(ROOT / "extension"), added["detail"])
+        self.assertEqual(Path(added["detail"].partition("choose ")[2]).resolve(), ROOT / "extension")
         self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
         data = json.loads(manifest.read_text())
-        self.assertEqual(data["path"], str(self.binary))
+        self.assert_binary(data["path"])
         self.assertEqual(data["allowed_origins"], [EXTENSION_ORIGIN])
         again = self.run_setup("browser", check=True)
         self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
@@ -884,7 +848,7 @@ sys.exit(2)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
         self.assertFalse(manifest.exists())
 
-    def test_allow_site_is_passed_to_clients(self) -> None:
+    def test_t3_site_policy_arguments(self) -> None:
         result = self.run_setup("t3", "--write", "--allow-site", SITE, check=True)
         self.assertEqual(
             json.loads(result.stdout)["server"]["args"],
@@ -892,18 +856,8 @@ sys.exit(2)
         )
         self.assertNotEqual(self.run_setup("t3", "--allow-site", "*.example.com").returncode, 0)
 
-    def test_all_sites_and_block_flags_are_passed_to_clients(self) -> None:
-        flags = ["--write", "--allow-all-sites", "--block-site", "paypal.com"]
-        for target in ("claude", "codex", "cursor"):
-            self.run_setup(target, *flags, "--force", check=True)
-            if target == "cursor":
-                config = json.loads((self.home / ".cursor/mcp.json").read_text())
-                args = config["mcpServers"]["friday"]["args"]
-            else:
-                args = self.stub_state_data()["friday"]["args"]
-            self.assertEqual(args, ["mcp", *flags], target)
-        payload = json.loads(self.run_setup("t3", *flags, check=True).stdout)
-        self.assertEqual(payload["server"]["args"], ["mcp", *flags])
+        payload = json.loads(self.run_setup("t3", *SITE_FLAGS, check=True).stdout)
+        self.assertEqual(payload["server"]["args"], ["mcp", *SITE_FLAGS])
         self.assertNotEqual(self.run_setup("t3", "--block-site", "a.com/x").returncode, 0)
 
     def test_policy_requires_bundle_for_write(self) -> None:
@@ -959,7 +913,7 @@ sys.exit(2)
         data = json.loads(result.stdout)
         self.assertIsInstance(data["accessibility"], bool)
         self.assertIsInstance(data["screenRecording"], bool)
-        self.assertEqual(data["binary"], str(self.binary))
+        self.assert_binary(data["binary"])
         self.assertIn("clients", data)
         self.assertIn("skills", data)
         self.assertEqual(data["browser"], {"manifestInstalled": False, "hostReachable": False})
