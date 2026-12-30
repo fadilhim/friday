@@ -8,15 +8,17 @@ import FridayCore
 /// (`--allow-bundle`, `--allow-site`, `--allow-all-sites`, `--block-site`, `--write`,
 /// `--read-only`, `--allow-screenshot`, `--dry-run`, `--max-actions`, `--audit`). The default is
 /// read-only.
-/// stdout carries JSON-RPC messages only; diagnostics never go to stdout.
+/// Once serving, stdout carries JSON-RPC messages only; diagnostics go to stderr.
 func runMCP(_ arguments: [String]) throws {
   var policyArguments = arguments
   if policyArguments.first == "mcp" {
     policyArguments.removeFirst()
   }
   let policy = try ExecutionPolicy(arguments: policyArguments)
+  // A client that closed stdout must surface as a write error, not kill the process silently.
+  signal(SIGPIPE, SIG_IGN)
   var server = MCPServer(policy: policy)
-  try server.serve()
+  server.serve()
 }
 
 private let mcpProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
@@ -39,7 +41,7 @@ private struct MCPServer {
   // Reads newline-delimited JSON-RPC messages serially until EOF.
   // Oversized lines are discarded up to the next newline and reported without
   // affecting later messages.
-  mutating func serve() throws {
+  mutating func serve() {
     var buffer = Data()
     var dropping = false
     var chunk = [UInt8](repeating: 0, count: 65_536)
@@ -48,7 +50,10 @@ private struct MCPServer {
       // POSIX read returns what is available; FileHandle would wait to fill the buffer.
       let count = read(STDIN_FILENO, &chunk, chunk.count)
       if count < 0, errno == EINTR { continue }
-      if count <= 0 { break }
+      if count < 0 {
+        exitAfterTransportFailure("cannot read stdin: \(String(cString: strerror(errno)))")
+      }
+      if count == 0 { break }
       for byte in chunk[..<count] {
         if byte == 0x0A {
           if dropping {
@@ -126,10 +131,9 @@ private struct MCPServer {
       return
     }
 
-    if !hasID {
-      handleNotification(method: method)
-      return
-    }
+    // Notifications need no response. `notifications/initialized` changes nothing either: only an
+    // answered initialize request opens the session.
+    if !hasID { return }
 
     handleRequest(id: rawID, method: method, params: params as? [String: Any])
   }
@@ -140,13 +144,6 @@ private struct MCPServer {
       return CFGetTypeID(number) != CFBooleanGetTypeID()
     }
     return false
-  }
-
-  private mutating func handleNotification(method: String) {
-    if method == "notifications/initialized" {
-      initialized = true
-    }
-    // notifications/cancelled and other notifications need no response.
   }
 
   private mutating func handleRequest(id: Any, method: String, params: [String: Any]?) {
@@ -290,8 +287,8 @@ private struct MCPServer {
         payload["direction"] = direction
       }
       if let pagesValue = arguments["pages"] {
-        guard let pages = numberValue(pagesValue), pages.isFinite, pages > 0 else {
-          throw MCPArgumentError(message: "friday_scroll pages must be a positive number")
+        guard let pages = numberValue(pagesValue), pages > 0, pages <= 20 else {
+          throw MCPArgumentError(message: "friday_scroll pages must be between 0 and 20")
         }
         payload["pages"] = pages
       }
@@ -330,10 +327,10 @@ private struct MCPServer {
 
   private func parseForeground(_ arguments: [String: Any]) throws -> Bool {
     guard let value = arguments["foreground"] else { return false }
-    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+    guard let foreground = booleanValue(value) else {
       throw MCPArgumentError(message: "foreground must be a boolean")
     }
-    return number.boolValue
+    return foreground
   }
 
   private func validateStep(_ value: Any, context: String) throws {
@@ -381,8 +378,8 @@ private struct MCPServer {
         }
       }
       if let pagesValue = step["pages"] {
-        guard let pages = numberValue(pagesValue), pages.isFinite, pages > 0 else {
-          throw MCPArgumentError(message: "\(context) step scroll pages must be a positive number")
+        guard let pages = numberValue(pagesValue), pages > 0, pages <= 20 else {
+          throw MCPArgumentError(message: "\(context) step scroll pages must be between 0 and 20")
         }
       }
       if let labelValue = step["label"] {
@@ -397,7 +394,7 @@ private struct MCPServer {
       if let value = step["value"], !(value is String) {
         throw MCPArgumentError(message: "\(context) step expect value must be a string")
       }
-      if let checked = step["checked"], !(checked is Bool) {
+      if let checked = step["checked"], booleanValue(checked) == nil {
         throw MCPArgumentError(message: "\(context) step expect checked must be a boolean")
       }
       if let timeout = step["timeoutMs"] {
@@ -405,7 +402,7 @@ private struct MCPServer {
           throw MCPArgumentError(message: "\(context) step expect timeoutMs must be 0...10000")
         }
       }
-      if let enabled = step["enabled"], !(enabled is Bool) {
+      if let enabled = step["enabled"], booleanValue(enabled) == nil {
         throw MCPArgumentError(message: "\(context) step expect enabled must be a boolean")
       }
     case "select":
@@ -521,11 +518,19 @@ private struct MCPServer {
   }
 
   private func send(_ object: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-    else { return }
-    var line = data
-    line.append(0x0A)
-    try? FileHandle.standardOutput.write(contentsOf: line)
+    do {
+      var line = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+      line.append(0x0A)
+      try FileHandle.standardOutput.write(contentsOf: line)
+    } catch {
+      exitAfterTransportFailure("cannot send a response: \(error)")
+    }
+  }
+
+  /// Stops serving: acting on more requests is unsafe when their replies cannot be delivered.
+  private func exitAfterTransportFailure(_ message: String) -> Never {
+    logToStandardError("MCP server: \(message)")
+    exit(1)
   }
 }
 
@@ -542,6 +547,14 @@ func integerValue(_ value: Any) -> Int? {
     return nil
   }
   return Int(exactly: number.doubleValue)
+}
+
+/// Accepts JSON true and false only. `as? Bool` would also accept the numbers 0 and 1.
+func booleanValue(_ value: Any) -> Bool? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+    return nil
+  }
+  return number.boolValue
 }
 
 func numberValue(_ value: Any) -> Double? {
