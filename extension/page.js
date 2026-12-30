@@ -188,7 +188,7 @@ export function snapshotPage(token, maxChars) {
       emit(depth, describe(node));
       if (isLeaf(node)) return;
       inner++;
-    } else if (/^h[1-6]$/.test(tag)) {
+    } else if (visible && /^h[1-6]$/.test(tag)) {
       emit(depth, `heading level=${tag[1]}`);
       inner++;
     }
@@ -350,8 +350,10 @@ export function snapshotPage(token, maxChars) {
       el.focus();
       if (el instanceof HTMLSelectElement) {
         if (submit) return { error: "submit is not supported for a select" };
+        // :disabled also covers an option in a disabled optgroup, which option.disabled does not.
         const matches = Array.from(el.options).filter(
-          (option) => !option.disabled && (option.label === text || option.value === text),
+          (option) =>
+            !option.matches(":disabled") && (option.label === text || option.value === text),
         );
         if (matches.length !== 1) return { error: `${matches.length} options match the text` };
         matches[0].selected = true;
