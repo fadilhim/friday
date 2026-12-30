@@ -173,8 +173,9 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
 
   func replaceNative(_ key: NativeKey) {
     guard let oldController = nativeControllers[key] else { return }
-    oldController.window.close()
+    // Unregister first so closing publishes nothing before the reset state.
     nativeControllers[key] = nil
+    oldController.window.close()
     // Publish the reset state before the replacement window exists. Press counts carry over.
     updateNative(key) { state in
       var reset = NativeWindowState(title: state.title)
@@ -191,34 +192,35 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
     syncNative(key)
   }
 
-  func closeNative(_ key: NativeKey) {
-    guard let controller = nativeControllers[key] else { return }
-    controller.window.close()
+  /// Records any close, whether from the fixture button or the title bar.
+  func nativeWindowClosed(_ key: NativeKey, controller: NativeWindowController) {
+    guard nativeControllers[key] === controller else { return }
     nativeControllers[key] = nil
     updateNative(key) { $0.windowNumber = nil }
+    // AppKit is still closing the window, so keep its owner alive until this event ends.
+    Task { @MainActor in withExtendedLifetime(controller) {} }
   }
 
-  func webLoaded() {
-    store.mutate { snapshot in
-      snapshot.web?.loaded = true
-      if let number = self.webController?.window.windowNumber {
-        snapshot.web?.windowNumber = number
-      }
-    }
-  }
-
+  /// The web fixture counts as loaded once its first complete DOM snapshot arrives.
   func webStateUpdated(_ body: [String: Any]) {
-    let email = body["email"] as? String ?? ""
-    let password = body["password"] as? String ?? ""
-    let subscribe = body["subscribe"] as? Bool ?? false
-    let country = body["country"] as? String ?? ""
-    let status = body["status"] as? String ?? ""
-    let delayedReady = body["delayedReady"] as? Bool ?? false
-    let scrollY = (body["scrollY"] as? NSNumber)?.doubleValue ?? 0
-    let incrementCount = (body["incrementCount"] as? NSNumber)?.intValue ?? 0
-    let duplicatePressCount = (body["duplicatePressCount"] as? NSNumber)?.intValue ?? 0
+    guard webController != nil else { return }
+    guard
+      let email = body["email"] as? String,
+      let password = body["password"] as? String,
+      let subscribe = body["subscribe"] as? Bool,
+      let country = body["country"] as? String,
+      let status = body["status"] as? String,
+      let delayedReady = body["delayedReady"] as? Bool,
+      let scrollY = body["scrollY"] as? Double,
+      let incrementCount = body["incrementCount"] as? Int,
+      let duplicatePressCount = body["duplicatePressCount"] as? Int
+    else {
+      FileHandle.standardError.write(Data("ignored incomplete web fixture snapshot\n".utf8))
+      return
+    }
     store.mutate { snapshot in
       guard var state = snapshot.web else { return }
+      state.loaded = true
       state.email = email
       state.password = password
       state.subscribe = subscribe
@@ -230,6 +232,11 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
       state.duplicatePressCount = duplicatePressCount
       snapshot.web = state
     }
+  }
+
+  func webWindowClosed() {
+    webController = nil
+    store.mutate { $0.web?.windowNumber = nil }
   }
 }
 

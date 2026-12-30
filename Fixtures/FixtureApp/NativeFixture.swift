@@ -8,7 +8,7 @@ final class FlippedView: NSView {
 
 /// Builds one disposable native AppKit fixture window.
 @MainActor
-final class NativeWindowController {
+final class NativeWindowController: NSObject, NSWindowDelegate {
   let window: NSWindow
   let stateKey: NativeKey
   private weak var delegate: FixtureAppDelegate?
@@ -144,6 +144,8 @@ final class NativeWindowController {
     window.title = title
     window.contentView = content
     window.isReleasedWhenClosed = false
+    super.init()
+    window.delegate = self
 
     incrementButton.target = self
     incrementButton.action = #selector(incrementPressed)
@@ -210,6 +212,10 @@ final class NativeWindowController {
   }
 
   @objc private func closePressed() {
-    delegate?.closeNative(stateKey)
+    window.close()
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    delegate?.nativeWindowClosed(stateKey, controller: self)
   }
 }

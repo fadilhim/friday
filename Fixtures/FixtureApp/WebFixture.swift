@@ -105,7 +105,9 @@ private let fixtureHTML = """
 
 /// Hosts a WKWebView fixture and forwards DOM state to the fixture store.
 @MainActor
-final class WebWindowController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class WebWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate,
+  WKScriptMessageHandler
+{
   let window: NSWindow
   let webView: WKWebView
   private weak var delegate: FixtureAppDelegate?
@@ -132,6 +134,7 @@ final class WebWindowController: NSObject, WKNavigationDelegate, WKScriptMessage
     ])
     window.contentView = content
     super.init()
+    window.delegate = self
     configuration.userContentController.add(self, name: "fixture")
     webView.navigationDelegate = self
     webView.loadHTMLString(fixtureHTML, baseURL: nil)
@@ -145,8 +148,15 @@ final class WebWindowController: NSObject, WKNavigationDelegate, WKScriptMessage
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    delegate?.webLoaded()
-    webView.evaluateJavaScript("window.__fixtureSend && window.__fixtureSend()") { _, _ in }
+    webView.evaluateJavaScript("window.__fixtureSend()") { _, error in
+      guard let error else { return }
+      let message = "Web fixture snapshot failed: \(error)\n"
+      FileHandle.standardError.write(Data(message.utf8))
+    }
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    delegate?.webWindowClosed()
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
