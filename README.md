@@ -50,6 +50,8 @@ friday setup claude --write --allow-bundle com.example.app --force
 friday setup remove claude
 ```
 
+`--force` replaces a different `friday` entry. Cursor keeps the entry's other settings. Claude and Codex would drop them, so setup refuses if the entry has any, such as env or tool approvals: edit it by hand, or remove it first. Claude and Codex entries are user-level; project entries are left alone.
+
 `friday mcp` serves `friday_apps`, `friday_inspect`, `friday_act`, `friday_batch`, `friday_scroll` and `friday_screenshot` over stdio. It is read-only until told otherwise:
 
 | Flag | Effect |
@@ -72,11 +74,11 @@ Read [Security](SECURITY.md) before connecting an agent. Even read-only access c
 The MCP server can open tabs in your normal, signed-in Chrome (125+) and read, click, type, scroll and screenshot them in the background.
 
 ```sh
-friday setup browser       # native messaging manifest; prints the extension folder
+friday setup browser       # native messaging manifest; says which folder to load
 friday setup claude --write --allow-site https://example.com --allow-screenshot --force
 ```
 
-Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the printed `extension` folder. `setup doctor` reports whether the manifest is installed and the extension is reachable. After updating friday, reload the extension in `chrome://extensions`: an older one refuses everything once `--allow-all-sites` or `--block-site` is used. `setup remove browser` removes the manifest.
+Then open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the `extension` folder. Setup prints its path when it is next to the executable or in the checkout that built it. After the source install above, it is `extension` in your clone; keep the clone. `setup doctor` reports whether the manifest is installed and the extension is reachable. After updating friday, reload the extension in `chrome://extensions`: an older one refuses everything once `--allow-all-sites` or `--block-site` is used. `setup remove browser` removes the manifest.
 
 The tools are `friday_browser_tabs`, `_navigate`, `_read`, `_click`, `_type`, `_scroll`, `_screenshot` and `_close`.
 

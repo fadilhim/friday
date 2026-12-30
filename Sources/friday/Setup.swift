@@ -128,7 +128,7 @@ private let fridaySkillMarkdown = #"""
   friday setup doctor
   ```
 
-  Registrations use the binary's stable absolute path, are idempotent, preserve unrelated config, refuse conflicting entries unless `--force` is passed, and keep the read-only default unless policy opt-ins are supplied. `browser` prints the extension folder to load at `chrome://extensions` (Developer mode, Load unpacked). `doctor` reports Accessibility and Screen Recording permission status without prompting, and whether the browser manifest is installed and the extension reachable.
+  Registrations use the binary's stable absolute path, are idempotent, preserve unrelated config, refuse conflicting entries unless `--force` is passed, and keep the read-only default unless policy opt-ins are supplied. For Claude and Codex, `--force` still refuses an entry with settings it would lose, such as env or tool approvals; ask the user before removing it. `browser` prints the extension folder to load at `chrome://extensions` (Developer mode, Load unpacked). If only the executable was installed, that is the `extension` folder of the checkout or release zip. `doctor` reports Accessibility and Screen Recording permission status without prompting, and whether the browser manifest is installed and the extension reachable.
 
   ## Safety rules
 
@@ -463,6 +463,8 @@ private func setupRunProcess(_ executable: String, arguments: [String]) throws -
   let process = Process()
   process.executableURL = URL(fileURLWithPath: executable)
   process.arguments = arguments
+  // A project config in the caller's directory must not shadow the user-level entry.
+  process.currentDirectoryURL = directory
   process.standardInput = FileHandle.nullDevice
   process.standardOutput = outputHandle
   process.standardError = errorHandle
@@ -473,12 +475,14 @@ private func setupRunProcess(_ executable: String, arguments: [String]) throws -
   }
   process.waitUntilExit()
 
-  let outputData = (try? Data(contentsOf: outputURL)) ?? Data()
-  let errorData = (try? Data(contentsOf: errorURL)) ?? Data()
-  return SetupProcessResult(
-    status: process.terminationStatus,
-    standardOutput: String(data: outputData, encoding: .utf8) ?? "",
-    standardError: String(data: errorData, encoding: .utf8) ?? "")
+  do {
+    return SetupProcessResult(
+      status: process.terminationStatus,
+      standardOutput: String(decoding: try Data(contentsOf: outputURL), as: UTF8.self),
+      standardError: String(decoding: try Data(contentsOf: errorURL), as: UTF8.self))
+  } catch {
+    throw CLIError("\(executable) ran, but its output cannot be read: \(error)")
+  }
 }
 
 private func setupResult(target: String, action: String, path: String? = nil, detail: String? = nil)
@@ -490,12 +494,8 @@ private func setupResult(target: String, action: String, path: String? = nil, de
   return result
 }
 
-private func setupJSONEqual(_ lhs: Any, _ rhs: Any) -> Bool {
-  guard
-    let left = try? JSONSerialization.data(withJSONObject: lhs, options: [.sortedKeys]),
-    let right = try? JSONSerialization.data(withJSONObject: rhs, options: [.sortedKeys])
-  else { return false }
-  return left == right
+private func setupJSONEqual(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
+  (lhs as NSDictionary).isEqual(to: rhs)
 }
 
 private func setupReadJSONObject(at url: URL) throws -> [String: Any]? {
@@ -518,6 +518,15 @@ private func setupReadJSONObject(at url: URL) throws -> [String: Any]? {
   return object
 }
 
+/// The `mcpServers` object shared by the Cursor and Claude config formats.
+private func setupMCPServers(in root: [String: Any], url: URL) throws -> [String: Any] {
+  guard let value = root["mcpServers"] else { return [:] }
+  guard let servers = value as? [String: Any] else {
+    throw CLIError("\(url.path) has a non-object mcpServers value")
+  }
+  return servers
+}
+
 private func setupWriteJSON(_ object: [String: Any], to url: URL) throws {
   let manager = FileManager.default
   try manager.createDirectory(
@@ -530,18 +539,31 @@ private func setupWriteJSON(_ object: [String: Any], to url: URL) throws {
 
 private func setupWriteText(_ text: String, to url: URL) throws {
   let manager = FileManager.default
-  let existingPermissions = (try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions]
-  try manager.createDirectory(
-    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
   do {
+    let permissions =
+      manager.fileExists(atPath: url.path)
+      ? try manager.attributesOfItem(atPath: url.path)[.posixPermissions] : nil
+    try manager.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data(text.utf8).write(to: url, options: [.atomic])
+    try manager.setAttributes(
+      [.posixPermissions: permissions ?? 0o644], ofItemAtPath: url.path)
   } catch {
-    throw CLIError("cannot write \(url.path): \(error)")
+    throw CLIError("cannot write \(url.path) or set its permissions: \(error)")
   }
-  if let existingPermissions {
-    try? manager.setAttributes([.posixPermissions: existingPermissions], ofItemAtPath: url.path)
-  } else {
-    try? manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+}
+
+/// Removes one file or symlink, never a directory. A dry run makes the same checks.
+private func setupRemoveFile(at url: URL, dryRun: Bool) throws {
+  var info = stat()
+  guard lstat(url.path, &info) == 0 else {
+    throw CLIError("cannot remove \(url.path): \(String(cString: strerror(errno)))")
+  }
+  guard info.st_mode & S_IFMT != S_IFDIR else {
+    throw CLIError("\(url.path) is a directory; not removing it")
+  }
+  guard dryRun || unlink(url.path) == 0 else {
+    throw CLIError("cannot remove \(url.path): \(String(cString: strerror(errno)))")
   }
 }
 
@@ -556,22 +578,21 @@ private func setupCursorAdd(
   binary: String, serverArguments: [String], dryRun: Bool, force: Bool
 ) throws -> [String: Any] {
   let url = setupCursorConfigURL()
-  let existingRoot = try setupReadJSONObject(at: url)
-  var root = existingRoot ?? [:]
-  var servers: [String: Any]
-  if let existingServers = root["mcpServers"] {
-    guard let dictionary = existingServers as? [String: Any] else {
-      throw CLIError("\(url.path) has a non-object mcpServers value")
-    }
-    servers = dictionary
-  } else {
-    servers = [:]
-  }
-  let desired: [String: Any] = ["command": binary, "args": serverArguments]
+  var root = try setupReadJSONObject(at: url) ?? [:]
+  var servers = try setupMCPServers(in: root, url: url)
+  // Settings such as env stay on the entry.
+  var desired = servers["friday"] as? [String: Any] ?? [:]
+  desired["command"] = binary
+  desired["args"] = serverArguments
 
   if let current = servers["friday"] {
-    if setupJSONEqual(current, desired) {
+    if let current = current as? [String: Any], setupJSONEqual(current, desired) {
       return setupResult(target: "cursor", action: "unchanged", path: url.path)
+    }
+    guard desired["url"] == nil, (desired["type"] as? String ?? "stdio") == "stdio" else {
+      throw CLIError(
+        "\(url.path) has a friday server that is not a stdio command; "
+          + "run `friday setup remove cursor` first")
     }
     guard force else {
       throw CLIError(
@@ -597,25 +618,15 @@ private func setupCursorAdd(
 
 private func setupCursorRemove(dryRun: Bool) throws -> [String: Any] {
   let url = setupCursorConfigURL()
-  guard let existingRoot = try setupReadJSONObject(at: url) else {
-    return setupResult(target: "cursor", action: "absent", path: url.path)
-  }
-  guard let serversValue = existingRoot["mcpServers"] else {
-    return setupResult(target: "cursor", action: "absent", path: url.path)
-  }
-  guard let servers = serversValue as? [String: Any] else {
-    throw CLIError("\(url.path) has a non-object mcpServers value")
-  }
-  guard servers["friday"] != nil else {
+  var root = try setupReadJSONObject(at: url) ?? [:]
+  var servers = try setupMCPServers(in: root, url: url)
+  guard servers.removeValue(forKey: "friday") != nil else {
     return setupResult(target: "cursor", action: "absent", path: url.path)
   }
   if dryRun {
     return setupResult(target: "cursor", action: "would-remove", path: url.path)
   }
-  var updatedServers = servers
-  updatedServers.removeValue(forKey: "friday")
-  var root = existingRoot
-  root["mcpServers"] = updatedServers
+  root["mcpServers"] = servers
   try setupWriteJSON(root, to: url)
   return setupResult(target: "cursor", action: "removed", path: url.path)
 }
@@ -636,17 +647,108 @@ private func setupCLIExecutable(_ target: String) throws -> String {
   return executable
 }
 
-private func setupCLIProbe(_ target: String, executable: String) throws -> String? {
-  let arguments =
-    target == "codex" ? ["mcp", "get", "--json", "friday"] : ["mcp", "get", "friday"]
-  let result = try setupRunProcess(executable, arguments: arguments)
-  if result.status == 0 { return result.standardOutput }
-  let message = setupCLIError(result)
-  // `mcp add` can replace an entry, so an unreadable config must not look absent.
-  guard message.range(of: "no mcp server", options: .caseInsensitive) != nil else {
-    throw CLIError("\(target) mcp get failed: \(message)")
+/// A client's user-level friday entry. `command` is nil when it is not a stdio command.
+private struct SetupRegistration {
+  var command: String?
+  var arguments: [String] = []
+  /// Settings besides the command that Claude's `mcp add` would drop. See
+  /// `setupCodexOtherSettings` for Codex.
+  var otherSettings: [String] = []
+
+  init(_ entry: [String: Any]) {
+    let arguments = entry["args"] ?? [String]()
+    if (entry["type"] as? String ?? "stdio") == "stdio", let arguments = arguments as? [String] {
+      command = entry["command"] as? String
+      self.arguments = arguments
+    }
   }
-  return nil
+}
+
+private func setupCLIRegistration(_ target: String, executable: String) throws
+  -> SetupRegistration?
+{
+  target == "claude"
+    ? try setupClaudeRegistration() : try setupCodexRegistration(executable: executable)
+}
+
+/// Reads Claude's user scope from its config file: `claude mcp get` reports whichever scope wins
+/// in the current directory, joins arguments with spaces and leaves settings out.
+private func setupClaudeRegistration() throws -> SetupRegistration? {
+  let directory = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"] ?? ""
+  let url = (directory.isEmpty ? setupHome() : URL(fileURLWithPath: directory))
+    .appendingPathComponent(".claude.json")
+  guard let root = try setupReadJSONObject(at: url),
+    let value = try setupMCPServers(in: root, url: url)["friday"]
+  else { return nil }
+  guard let entry = value as? [String: Any] else {
+    throw CLIError("\(url.path) has a friday server that is not an object")
+  }
+  var registration = SetupRegistration(entry)
+  registration.otherSettings = entry.keys.filter {
+    switch $0 {
+    case "type", "command", "args": return false
+    case "env": return (entry["env"] as? [String: Any])?.isEmpty != true
+    default: return true
+    }
+  }.sorted()
+  return registration
+}
+
+private func setupCodexRegistration(executable: String) throws -> SetupRegistration? {
+  let result = try setupRunProcess(executable, arguments: ["mcp", "get", "--json", "friday"])
+  guard result.status == 0 else {
+    let message = setupCLIError(result)
+    // `mcp add` can replace an entry, so an unreadable config must not look absent.
+    guard message.range(of: "no mcp server", options: .caseInsensitive) != nil else {
+      throw CLIError("codex mcp get failed: \(message)")
+    }
+    return nil
+  }
+  guard
+    let entry = try? JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8))
+      as? [String: Any],
+    let transport = entry["transport"] as? [String: Any]
+  else {
+    throw CLIError("codex mcp get returned an unexpected format")
+  }
+  return SetupRegistration(transport)
+}
+
+/// Finds friday settings in Codex's config.toml besides command and args. `codex mcp get` omits
+/// some of them, such as tool approvals. This is a line scan, not a TOML parser: a layout it does
+/// not recognize is reported as a setting, so the entry is left alone.
+private func setupCodexOtherSettings() throws -> [String] {
+  let directory = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+  let url =
+    (directory.isEmpty
+    ? setupHome().appendingPathComponent(".codex") : URL(fileURLWithPath: directory))
+    .appendingPathComponent("config.toml")
+  let text: String
+  do {
+    text = try String(contentsOf: url, encoding: .utf8)
+  } catch {
+    throw CLIError("cannot read \(url.path): \(error)")
+  }
+  var settings: [String] = []
+  var foundTable = false
+  var inTable = false
+  for line in text.split(whereSeparator: \.isNewline) {
+    let compact = line.filter { !$0.isWhitespace && $0 != "\"" && $0 != "'" }
+    if compact.hasPrefix("[") {
+      inTable = compact.hasPrefix("[mcp_servers.friday]")
+      foundTable = foundTable || inTable
+      if compact.hasPrefix("[mcp_servers.friday.") {
+        settings.append(String(compact.dropFirst("[mcp_servers.".count).prefix { $0 != "]" }))
+      }
+    } else if inTable,
+      let match = line.range(
+        of: #"^\s*("[^"]*"|'[^']*'|[\w-]+)\s*[=.]"#, options: .regularExpression)
+    {
+      let key = line[match].filter { !$0.isWhitespace && !"\"'=.".contains($0) }
+      if key != "command", key != "args" { settings.append(key) }
+    }
+  }
+  return foundTable ? settings : ["an entry outside a [mcp_servers.friday] table"]
 }
 
 private func setupCLIAddArguments(target: String, binary: String, serverArguments: [String])
@@ -668,58 +770,76 @@ private func setupCLIAdd(
   target: String, binary: String, serverArguments: [String], dryRun: Bool, force: Bool
 ) throws -> [String: Any] {
   let executable = try setupCLIExecutable(target)
-  if let existingOutput = try setupCLIProbe(target, executable: executable) {
-    if let existing = setupParseCLIConfiguration(existingOutput),
-      existing.command == binary, existing.arguments == serverArguments
-    {
+  let existing = try setupCLIRegistration(target, executable: executable)
+  if let existing {
+    if existing.command == binary, existing.arguments == serverArguments {
       return setupResult(target: target, action: "unchanged")
     }
     guard force else {
       throw CLIError(
         "\(target) already has a different friday MCP server; pass --force to replace it")
     }
-    if dryRun {
-      return setupResult(target: target, action: "would-update")
+    let lost = target == "codex" ? try setupCodexOtherSettings() : existing.otherSettings
+    guard existing.command != nil, lost.isEmpty else {
+      let reason =
+        existing.command == nil
+        ? "is not a stdio command"
+        : "has settings that would be lost (\(lost.joined(separator: ", ")))"
+      throw CLIError(
+        "\(target)'s friday MCP server \(reason); edit it by hand, or run "
+          + "`friday setup remove \(target)` first to discard it")
     }
-    let remove = try setupRunProcess(executable, arguments: setupCLIRemoveArguments(target: target))
-    guard remove.status == 0 else {
-      throw CLIError("\(target) mcp remove failed: \(setupCLIError(remove))")
-    }
-    let add = try setupRunProcess(
-      executable,
-      arguments: setupCLIAddArguments(
-        target: target, binary: binary, serverArguments: serverArguments))
-    guard add.status == 0 else {
-      throw CLIError("\(target) mcp add failed: \(setupCLIError(add))")
-    }
-    return setupResult(target: target, action: "updated")
+  }
+  if dryRun {
+    return setupResult(target: target, action: existing == nil ? "would-add" : "would-update")
   }
 
-  if dryRun {
-    return setupResult(target: target, action: "would-add")
+  // `codex mcp add` replaces an entry in one write. Claude refuses to, so remove the old one first
+  // and put it back if the new one is rejected.
+  let removesFirst = existing != nil && target == "claude"
+  if removesFirst {
+    try setupCLIRun(executable, target: target, arguments: setupCLIRemoveArguments(target: target))
   }
-  let add = try setupRunProcess(
-    executable,
-    arguments: setupCLIAddArguments(
-      target: target, binary: binary, serverArguments: serverArguments))
-  guard add.status == 0 else {
-    throw CLIError("\(target) mcp add failed: \(setupCLIError(add))")
+  do {
+    try setupCLIRun(
+      executable, target: target,
+      arguments: setupCLIAddArguments(
+        target: target, binary: binary, serverArguments: serverArguments))
+  } catch {
+    guard removesFirst, let existing, let command = existing.command else { throw error }
+    do {
+      try setupCLIRun(
+        executable, target: target,
+        arguments: setupCLIAddArguments(
+          target: target, binary: command, serverArguments: existing.arguments))
+    } catch let restoreError {
+      throw CLIError(
+        "\(error); the previous entry could not be restored (\(restoreError)). "
+          + "It ran \([command] + existing.arguments)")
+    }
+    throw CLIError("\(error); the previous entry was restored")
   }
-  return setupResult(target: target, action: "added")
+  return setupResult(target: target, action: existing == nil ? "added" : "updated")
+}
+
+/// Runs a client CLI command that changes its configuration.
+private func setupCLIRun(_ executable: String, target: String, arguments: [String]) throws {
+  let result = try setupRunProcess(executable, arguments: arguments)
+  guard result.status == 0 else {
+    throw CLIError(
+      "\(target) \(arguments.prefix(2).joined(separator: " ")) failed: \(setupCLIError(result))")
+  }
 }
 
 private func setupCLIRemove(target: String, dryRun: Bool) throws -> [String: Any] {
   let executable = try setupCLIExecutable(target)
-  guard try setupCLIProbe(target, executable: executable) != nil else {
+  guard try setupCLIRegistration(target, executable: executable) != nil else {
     return setupResult(target: target, action: "absent")
   }
   if dryRun {
     return setupResult(target: target, action: "would-remove")
   }
-  let remove = try setupRunProcess(executable, arguments: setupCLIRemoveArguments(target: target))
-  guard remove.status == 0 else {
-    throw CLIError("\(target) mcp remove failed: \(setupCLIError(remove))")
-  }
+  try setupCLIRun(executable, target: target, arguments: setupCLIRemoveArguments(target: target))
   return setupResult(target: target, action: "removed")
 }
 
@@ -728,100 +848,6 @@ private func setupCLIError(_ result: SetupProcessResult) -> String {
   if !trimmed.isEmpty { return trimmed }
   let output = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
   return output.isEmpty ? "exit status \(result.status)" : output
-}
-
-private func setupParseCLIConfiguration(_ output: String) -> (command: String, arguments: [String])?
-{
-  let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-  if trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
-    let data = trimmed.data(using: .utf8),
-    let parsed = try? JSONSerialization.jsonObject(with: data),
-    let extracted = setupExtractCommandAndArguments(parsed)
-  {
-    return extracted
-  }
-
-  var command: String?
-  var arguments: [String] = []
-  for rawLine in output.split(whereSeparator: \.isNewline) {
-    let line = rawLine.trimmingCharacters(in: .whitespaces)
-    let lower = line.lowercased()
-    if lower.hasPrefix("command:") {
-      command = line.dropFirst("command:".count).trimmingCharacters(in: .whitespaces)
-    } else if lower.hasPrefix("args:") {
-      let rest = line.dropFirst("args:".count).trimmingCharacters(in: .whitespaces)
-      arguments = setupSplitArguments(rest)
-    }
-  }
-  guard let command, !command.isEmpty else { return nil }
-  return (command, arguments)
-}
-
-private func setupExtractCommandAndArguments(_ value: Any) -> (
-  command: String, arguments: [String]
-)? {
-  if let dictionary = value as? [String: Any] {
-    if let command = dictionary["command"] as? String, let rawArguments = dictionary["args"] {
-      if let strings = rawArguments as? [String] {
-        return (command, strings)
-      }
-      if let items = rawArguments as? [Any] {
-        let strings = items.compactMap { $0 as? String }
-        if strings.count == items.count { return (command, strings) }
-      }
-    }
-    for key in dictionary.keys.sorted() {
-      if key == "command" || key == "args" { continue }
-      if let nested = dictionary[key], let found = setupExtractCommandAndArguments(nested) {
-        return found
-      }
-    }
-  } else if let array = value as? [Any] {
-    for item in array {
-      if let found = setupExtractCommandAndArguments(item) { return found }
-    }
-  }
-  return nil
-}
-
-private func setupSplitArguments(_ text: String) -> [String] {
-  var result: [String] = []
-  var current = ""
-  var quote: Character?
-  var escaped = false
-  for character in text {
-    if escaped {
-      current.append(character)
-      escaped = false
-      continue
-    }
-    if character == "\\" && quote != nil {
-      escaped = true
-      continue
-    }
-    if let active = quote {
-      if character == active {
-        quote = nil
-      } else {
-        current.append(character)
-      }
-      continue
-    }
-    if character == "\"" || character == "'" {
-      quote = character
-      continue
-    }
-    if character.isWhitespace {
-      if !current.isEmpty {
-        result.append(current)
-        current = ""
-      }
-      continue
-    }
-    current.append(character)
-  }
-  if !current.isEmpty { result.append(current) }
-  return result
 }
 
 // MARK: - Skill
@@ -834,7 +860,12 @@ private func setupSkillInstall(path: URL, dryRun: Bool, force: Bool) throws -> [
     if isDirectory.boolValue {
       throw CLIError("\(path.path) is a directory")
     }
-    let existing = (try? Data(contentsOf: path)) ?? Data()
+    let existing: Data
+    do {
+      existing = try Data(contentsOf: path)
+    } catch {
+      throw CLIError("cannot read \(path.path): \(error)")
+    }
     if existing == Data(fridaySkillMarkdown.utf8) {
       return setupResult(target: "skill", action: "unchanged", path: path.path)
     }
@@ -863,18 +894,12 @@ private func setupSkillRemove(path: URL, dryRun: Bool, force: Bool) throws -> [S
   guard force || (try? Data(contentsOf: path)) == Data(fridaySkillMarkdown.utf8) else {
     throw CLIError("\(path.path) differs from the bundled skill; pass --force to remove it")
   }
+  try setupRemoveFile(at: path, dryRun: dryRun)
   if dryRun {
     return setupResult(target: "skill", action: "would-remove", path: path.path)
   }
-  do {
-    try manager.removeItem(at: path)
-  } catch {
-    throw CLIError("cannot remove \(path.path): \(error)")
-  }
-  let directory = path.deletingLastPathComponent()
-  if let contents = try? manager.contentsOfDirectory(atPath: directory.path), contents.isEmpty {
-    try? manager.removeItem(at: directory)
-  }
+  // Only succeeds when the skill's folder is empty.
+  rmdir(path.deletingLastPathComponent().path)
   return setupResult(target: "skill", action: "removed", path: path.path)
 }
 
@@ -943,13 +968,9 @@ private func setupBrowserRemove(dryRun: Bool) throws -> [String: Any] {
   guard FileManager.default.fileExists(atPath: url.path) else {
     return setupResult(target: "browser", action: "absent", path: url.path)
   }
+  try setupRemoveFile(at: url, dryRun: dryRun)
   if dryRun {
     return setupResult(target: "browser", action: "would-remove", path: url.path)
-  }
-  do {
-    try FileManager.default.removeItem(at: url)
-  } catch {
-    throw CLIError("cannot remove \(url.path): \(error)")
   }
   return setupResult(
     target: "browser", action: "removed", path: url.path,

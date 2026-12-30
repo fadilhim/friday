@@ -121,7 +121,7 @@ friday setup remove <claude|codex|cursor|skill|browser> [--claude] [--dry-run]
 friday setup doctor
 ```
 
-Registrations use the binary's stable absolute path, are idempotent, preserve unrelated config, refuse conflicting entries unless `--force` is passed, and keep the read-only default unless policy opt-ins are supplied. `browser` prints the extension folder to load at `chrome://extensions` (Developer mode, Load unpacked). `doctor` reports Accessibility and Screen Recording permission status without prompting, and whether the browser manifest is installed and the extension reachable.
+Registrations use the binary's stable absolute path, are idempotent, preserve unrelated config, refuse conflicting entries unless `--force` is passed, and keep the read-only default unless policy opt-ins are supplied. For Claude and Codex, `--force` still refuses an entry with settings it would lose, such as env or tool approvals; ask the user before removing it. `browser` prints the extension folder to load at `chrome://extensions` (Developer mode, Load unpacked). If only the executable was installed, that is the `extension` folder of the checkout or release zip. `doctor` reports Accessibility and Screen Recording permission status without prompting, and whether the browser manifest is installed and the extension reachable.
 
 ## Safety rules
 
