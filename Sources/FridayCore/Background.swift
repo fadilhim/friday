@@ -6,11 +6,9 @@ import Foundation
 // Background mode is the default: the user keeps working on the same Mac, so a step that could
 // take over their focus, keys or screen is refused unless the caller passed foreground.
 
-/// The actions that could interrupt the user.
 enum InterruptingAction: String {
   /// Opens a real menu, which can raise a covered window.
   case select
-  /// Moves keyboard focus.
   case focus
   /// The `set` fallback: focus, selection and posted keys.
   case typedSet
@@ -76,7 +74,7 @@ func cameForwardNote(failure: String?, dispatched: Bool) -> String {
 
 /// Asks both the app and the workspace, and believes either one that says yes.
 func isFrontmost(_ pid: pid_t) -> Bool {
-  if boolAttribute(applicationElement(pid), kAXFrontmostAttribute as CFString) == true {
+  if boolAttribute(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString) == true {
     return true
   }
   // NSWorkspace only notices an app switch when the run loop turns.

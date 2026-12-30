@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -23,7 +24,8 @@ private func temporaryDirectory() throws -> URL {
   return url
 }
 
-private func failure(_ body: () throws -> Data) -> String {
+/// The error description, or an empty string when `body` succeeds.
+func failure<T>(_ body: () throws -> T) -> String {
   do {
     _ = try body()
     return ""
@@ -34,9 +36,9 @@ private func failure(_ body: () throws -> Data) -> String {
 
 @Test func policyDefaultsAndWriteOptIn() throws {
   let server = try ExecutionPolicy(arguments: [])
-  #expect(server.readOnly && !server.allowsScreenshots && server.maxActions == 20)
+  #expect(server.writeAccess == .readOnly && !server.allowsScreenshots && server.maxActions == 20)
   let cli = try ExecutionPolicy(arguments: [], defaultReadOnly: false)
-  #expect(cli.writeAccess == .unrestricted && cli.actionsUnlimited)
+  #expect(cli.writeAccess == .unrestricted && cli.maxActions == .max)
   #expect(throws: CLIError.self) { try ExecutionPolicy(arguments: ["--write"]) }
   let writer = try ExecutionPolicy(arguments: ["--write", "--allow-bundle", "a.b"])
   #expect(writer.allowsWrites(forBundle: "a.b"))
@@ -71,6 +73,25 @@ private func failure(_ body: () throws -> Data) -> String {
   let data = try execute(request("batch", steps: [press]), policy: policy)
   let json = String(decoding: data, as: UTF8.self)
   #expect(json.contains(#""dryRun":true"#) && json.contains(#""completed":0"#))
+}
+
+@Test func dryRunScreenshotRejectsPathsThatCannotBeWritten() throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = directory.appendingPathComponent("file")
+  try Data().write(to: file)
+  let policy = try ExecutionPolicy(arguments: unrestrictedDryRun, defaultReadOnly: false)
+  func capture(_ url: URL) -> String {
+    var shot = request("screenshot")
+    shot.path = url.path
+    return failure { try execute(shot, policy: policy) }
+  }
+  let output = directory.appendingPathComponent("window.png")
+  #expect(capture(output).isEmpty)
+  #expect(!FileManager.default.fileExists(atPath: output.path))
+  #expect(capture(file.appendingPathComponent("window.png")).contains("not a directory"))
+  #expect(capture(directory.appendingPathComponent("no/window.png")).contains("does not exist"))
+  #expect(capture(directory.appendingPathComponent("window.jpg")).contains("must end in .png"))
 }
 
 @Test func privateOutputReplacesOnlyTheRequestedDirectoryEntry() throws {
@@ -108,16 +129,31 @@ private func failure(_ body: () throws -> Data) -> String {
   secret.path = "/secretpath"
   _ = try execute(secret, policy: policy)
   secret.steps = [Step(op: "secretop")]
-  _ = failure { try execute(secret, policy: policy) }
+  #expect(failure { try execute(secret, policy: policy) }.contains("unknown op"))
   secret.op = "secretcommand"
-  _ = failure { try execute(secret, policy: policy) }
+  #expect(failure { try execute(secret, policy: policy) }.contains("unknown op"))
   let log = try AuditLog(path: path)
   try log.append(AuditEvent(event: .error, error: CLIError("target not found (hunter2)")))
 
   let text = try String(contentsOfFile: path, encoding: .utf8)
   #expect(!text.contains("secret") && !text.contains("hunter2"))
-  #expect(text.contains(#""error":"invalid-request""#))
-  #expect(text.contains(#""error":"target-not-found""#))
+  struct Record: Decodable, Equatable {
+    let event: String
+    var op: String?
+    var error: String?
+  }
+  let records = try text.split(separator: "\n").map {
+    try JSONDecoder().decode(Record.self, from: Data($0.utf8))
+  }
+  #expect(
+    records == [
+      Record(event: "request", op: "batch"), Record(event: "result", op: "batch"),
+      Record(event: "request", op: "batch"),
+      Record(event: "error", op: "batch", error: "invalid-request"),
+      // An unknown command name is request content, so it is left out.
+      Record(event: "request"), Record(event: "error", error: "invalid-request"),
+      Record(event: "error", error: "target-not-found"),
+    ])
   let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
   #expect(mode == 0o600)
 }
@@ -223,4 +259,27 @@ private func failure(_ body: () throws -> Data) -> String {
   #expect(message(hidden: true, offScreen: true).hasSuffix("the app is hidden"))
   #expect(message(offScreen: true).contains("another Space"))
   #expect(message() == #"window not found: "T" for pid 1"#)
+}
+
+@Test func windowNumberNeverComesFromAConflictingTitle() {
+  let frame = CGRect(x: 10, y: 20, width: 300, height: 200)
+  func entry(_ number: Int, _ title: String?, at frame: CGRect = frame) -> [String: Any] {
+    var entry: [String: Any] = [
+      kCGWindowNumber as String: number,
+      kCGWindowBounds as String: frame.dictionaryRepresentation,
+    ]
+    entry[kCGWindowName as String] = title
+    return entry
+  }
+  func number(_ onScreen: [[String: Any]], _ all: [[String: Any]] = []) -> Int? {
+    matchingWindowNumber(title: "Target", frame: frame, in: [onScreen, all])
+  }
+  let elsewhere = frame.offsetBy(dx: 50, dy: 0)
+  #expect(number([entry(1, "Sibling")]) == nil)
+  // The target is off screen behind a visible sibling with the same frame.
+  #expect(number([entry(1, "Sibling")], [entry(1, "Sibling"), entry(2, "Target")]) == 2)
+  #expect(number([entry(1, "Target", at: elsewhere), entry(2, "Target")]) == 2)
+  // Titles are missing without Screen Recording permission, so the frame has to do.
+  #expect(number([entry(1, nil), entry(2, nil, at: elsewhere)]) == 1)
+  #expect(number([entry(1, nil), entry(2, nil)]) == nil)
 }

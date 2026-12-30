@@ -30,15 +30,11 @@ func stringAttribute(_ node: AXUIElement, _ name: CFString) -> String? {
 }
 
 func numberAttribute(_ node: AXUIElement, _ name: CFString) -> Double? {
-  guard let value = attribute(node, name) else { return nil }
-  if let number = value as? NSNumber { return number.doubleValue }
-  return nil
+  (attribute(node, name) as? NSNumber)?.doubleValue
 }
 
 func boolAttribute(_ node: AXUIElement, _ name: CFString) -> Bool? {
-  guard let value = attribute(node, name) else { return nil }
-  if let number = value as? NSNumber { return number.boolValue }
-  return nil
+  (attribute(node, name) as? NSNumber)?.boolValue
 }
 
 var axRoleAttribute: CFString { kAXRoleAttribute as CFString }
@@ -50,7 +46,6 @@ var axValueAttribute: CFString { kAXValueAttribute as CFString }
 var axChildrenAttribute: CFString { kAXChildrenAttribute as CFString }
 var axEnabledAttribute: CFString { kAXEnabledAttribute as CFString }
 var axFocusedAttribute: CFString { kAXFocusedAttribute as CFString }
-var axSelectedAttribute: CFString { kAXSelectedAttribute as CFString }
 var axWindowNumberAttribute: CFString { "AXWindowNumber" as CFString }
 
 /// Role aliases accepted on the command line, so callers do not need the AX prefix.
@@ -116,17 +111,6 @@ package struct Node: Encodable, Sendable {
   package var value: String?
   package var enabled: Bool?
   package var children: [Node]?
-
-  init(
-    role: String, label: String? = nil, value: String? = nil, enabled: Bool? = nil,
-    children: [Node]? = nil
-  ) {
-    self.role = role
-    self.label = label
-    self.value = value
-    self.enabled = enabled
-    self.children = children
-  }
 }
 
 private func trimmed(_ text: String, limit: Int = 120) -> String {
@@ -188,19 +172,20 @@ struct CollectedNodes {
 }
 
 /// Collects all descendants, bounded. Reports truncation so callers can fail closed.
+/// A secure node is kept, but its children can expose its content, so they are never visited.
 func collectNodes(_ root: AXUIElement, limit: Int = 5000) -> CollectedNodes {
   var nodes: [AXUIElement] = []
   var visited = 0
   var truncated = false
 
   func visit(_ node: AXUIElement) {
-    if truncated { return }
     guard visited < limit else {
       truncated = true
       return
     }
     visited += 1
     if role(of: node) != "AXWindow" { nodes.append(node) }
+    if isSecure(node) { return }
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(node, axChildrenAttribute, &value)
     // An unreadable subtree could hide a duplicate, so it counts as incomplete.
@@ -246,8 +231,7 @@ package func resolveTarget(
   guard !matches.isEmpty else {
     let nearby = all.compactMap { candidate -> String? in
       guard normalizedRole(role(of: candidate)) == normalized else { return nil }
-      guard let text = label(of: candidate) else { return nil }
-      return "\(text)"
+      return label(of: candidate)
     }
     let hint =
       nearby.isEmpty
@@ -297,7 +281,6 @@ package func setValue(
   }
   if original == value { return "existing" }
 
-  // Direct value writes replace the whole field and need no focus.
   _ = AXUIElementSetAttributeValue(element, axValueAttribute, value as CFString)
   let afterValueWrite = observedValue(element)
   if afterValueWrite == value { return "AXValue" }
@@ -360,7 +343,7 @@ package func setValue(
 /// application-level focused element, so that check applies only when available.
 func isFocused(_ element: AXUIElement, window: ResolvedWindow) -> Bool {
   guard boolAttribute(element, axFocusedAttribute) == true else { return false }
-  let app = applicationElement(window.pid)
+  let app = AXUIElementCreateApplication(window.pid)
   if let appFocused = axElement(attribute(app, kAXFocusedUIElementAttribute as CFString)) {
     return CFEqual(appFocused, element)
   }
@@ -396,17 +379,19 @@ func selectAllText(_ element: AXUIElement) -> Bool {
 /// Posts key events straight to the target process, so focus never leaves the current app.
 /// Used only after the field has been focused through AX. `beforeEach` runs before every
 /// character and throws to stop. The private source and empty flags keep modifiers the user
-/// is holding out of the events.
-func typeIntoPid(_ pid: pid_t, _ text: String, beforeEach: () throws -> Void) rethrows {
+/// is holding out of the events. Both halves of a key press are created before either is
+/// posted, so a failure never leaves a key down.
+func typeIntoPid(_ pid: pid_t, _ text: String, beforeEach: () throws -> Void) throws {
   let source = CGEventSource(stateID: .privateState)
   for character in text {
     try beforeEach()
     let units = Array(String(character).utf16)
-    for isDown in [true, false] {
-      guard
-        let event = CGEvent(
-          keyboardEventSource: source, virtualKey: 0, keyDown: isDown)
-      else { continue }
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+    else {
+      throw CLIError("cannot create keyboard events; the text may be partly written")
+    }
+    for event in [down, up] {
       event.flags = []
       event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
       event.postToPid(pid)

@@ -1,4 +1,3 @@
-import CoreFoundation
 import Foundation
 import FridayCore
 
@@ -53,8 +52,9 @@ func mcpBrowserRequest(_ op: BrowserRequest.Op, _ arguments: [String: Any]) thro
     request.ref = try string("ref", maximum: 64)
     request.text = try string("text", maximum: mcpMaximumTextCharacters, allowEmpty: true)
     if let value = arguments["submit"] {
-      guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID(), let submit = value as? Bool
-      else { throw MCPArgumentError(message: "\(tool) submit must be a boolean") }
+      guard let submit = booleanValue(value) else {
+        throw MCPArgumentError(message: "\(tool) submit must be a boolean")
+      }
       request.submit = submit
     }
   case .scroll:

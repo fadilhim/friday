@@ -8,15 +8,17 @@ import FridayCore
 /// (`--allow-bundle`, `--allow-site`, `--allow-all-sites`, `--block-site`, `--write`,
 /// `--read-only`, `--allow-screenshot`, `--dry-run`, `--max-actions`, `--audit`). The default is
 /// read-only.
-/// stdout carries JSON-RPC messages only; diagnostics never go to stdout.
+/// Once serving, stdout carries JSON-RPC messages only; diagnostics go to stderr.
 func runMCP(_ arguments: [String]) throws {
   var policyArguments = arguments
   if policyArguments.first == "mcp" {
     policyArguments.removeFirst()
   }
   let policy = try ExecutionPolicy(arguments: policyArguments)
+  // A client that closed stdout must surface as a write error, not kill the process silently.
+  signal(SIGPIPE, SIG_IGN)
   var server = MCPServer(policy: policy)
-  try server.serve()
+  server.serve()
 }
 
 private let mcpProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
@@ -39,7 +41,7 @@ private struct MCPServer {
   // Reads newline-delimited JSON-RPC messages serially until EOF.
   // Oversized lines are discarded up to the next newline and reported without
   // affecting later messages.
-  mutating func serve() throws {
+  mutating func serve() {
     var buffer = Data()
     var dropping = false
     var chunk = [UInt8](repeating: 0, count: 65_536)
@@ -48,12 +50,14 @@ private struct MCPServer {
       // POSIX read returns what is available; FileHandle would wait to fill the buffer.
       let count = read(STDIN_FILENO, &chunk, chunk.count)
       if count < 0, errno == EINTR { continue }
-      if count <= 0 { break }
+      if count < 0 {
+        exitAfterTransportFailure("cannot read stdin: \(String(cString: strerror(errno)))")
+      }
+      if count == 0 { break }
       for byte in chunk[..<count] {
         if byte == 0x0A {
           if dropping {
             dropping = false
-            buffer.removeAll(keepingCapacity: true)
             sendError(id: NSNull(), code: -32600, message: "Request exceeds the message size limit")
             continue
           }
@@ -126,10 +130,9 @@ private struct MCPServer {
       return
     }
 
-    if !hasID {
-      handleNotification(method: method)
-      return
-    }
+    // Notifications need no response. `notifications/initialized` changes nothing either: only an
+    // answered initialize request opens the session.
+    if !hasID { return }
 
     handleRequest(id: rawID, method: method, params: params as? [String: Any])
   }
@@ -142,30 +145,19 @@ private struct MCPServer {
     return false
   }
 
-  private mutating func handleNotification(method: String) {
-    if method == "notifications/initialized" {
-      initialized = true
-    }
-    // notifications/cancelled and other notifications need no response.
-  }
-
   private mutating func handleRequest(id: Any, method: String, params: [String: Any]?) {
+    if !initialized, method == "tools/list" || method == "tools/call" {
+      sendError(id: id, code: -32002, message: "Server not initialized")
+      return
+    }
     switch method {
     case "initialize":
       handleInitialize(id: id, params: params)
     case "ping":
       sendResult(id: id, result: [String: Any]())
     case "tools/list":
-      guard initialized else {
-        sendError(id: id, code: -32002, message: "Server not initialized")
-        return
-      }
       sendResult(id: id, result: ["tools": mcpToolDefinitions()])
     case "tools/call":
-      guard initialized else {
-        sendError(id: id, code: -32002, message: "Server not initialized")
-        return
-      }
       do {
         let result = try callTool(params: params)
         sendResult(id: id, result: result)
@@ -226,7 +218,7 @@ private struct MCPServer {
     switch name {
     case "friday_apps":
       try rejectUnknownKeys(arguments, allowed: [], tool: name)
-      return executeApps()
+      return awaitEngine(["op": "apps"])
 
     case "friday_inspect":
       try rejectUnknownKeys(arguments, allowed: ["pid", "window"], tool: name)
@@ -277,30 +269,10 @@ private struct MCPServer {
       try rejectUnknownKeys(
         arguments, allowed: ["pid", "window", "direction", "pages", "label"], tool: name)
       let target = try parseTarget(arguments)
-      var payload: [String: Any] = [
-        "op": "scroll",
-        "pid": target.pid,
-        "window": target.window,
-      ]
-      if let directionValue = arguments["direction"] {
-        guard let direction = directionValue as? String, direction == "up" || direction == "down"
-        else {
-          throw MCPArgumentError(message: "friday_scroll direction must be \"up\" or \"down\"")
-        }
-        payload["direction"] = direction
-      }
-      if let pagesValue = arguments["pages"] {
-        guard let pages = numberValue(pagesValue), pages.isFinite, pages > 0 else {
-          throw MCPArgumentError(message: "friday_scroll pages must be a positive number")
-        }
-        payload["pages"] = pages
-      }
-      if let labelValue = arguments["label"] {
-        guard let label = labelValue as? String, !label.isEmpty else {
-          throw MCPArgumentError(message: "friday_scroll label must be a non-empty string")
-        }
-        payload["label"] = label
-      }
+      try validateScroll(arguments, context: name)
+      var payload = arguments
+      payload["op"] = "scroll"
+      payload["pid"] = target.pid
       return awaitEngine(payload)
 
     case "friday_screenshot":
@@ -330,10 +302,29 @@ private struct MCPServer {
 
   private func parseForeground(_ arguments: [String: Any]) throws -> Bool {
     guard let value = arguments["foreground"] else { return false }
-    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+    guard let foreground = booleanValue(value) else {
       throw MCPArgumentError(message: "foreground must be a boolean")
     }
-    return number.boolValue
+    return foreground
+  }
+
+  /// Checks the optional scroll fields shared by `friday_scroll` and the scroll step.
+  private func validateScroll(_ fields: [String: Any], context: String) throws {
+    if let value = fields["direction"] {
+      guard let direction = value as? String, direction == "up" || direction == "down" else {
+        throw MCPArgumentError(message: "\(context) direction must be \"up\" or \"down\"")
+      }
+    }
+    if let value = fields["pages"] {
+      guard let pages = numberValue(value), pages > 0, pages <= 20 else {
+        throw MCPArgumentError(message: "\(context) pages must be between 0 and 20")
+      }
+    }
+    if let value = fields["label"] {
+      guard let label = value as? String, !label.isEmpty else {
+        throw MCPArgumentError(message: "\(context) label must be a non-empty string")
+      }
+    }
   }
 
   private func validateStep(_ value: Any, context: String) throws {
@@ -349,55 +340,36 @@ private struct MCPServer {
         throw MCPArgumentError(message: "\(context) step \(op) does not accept \"\(key)\"")
       }
     }
-    func requireString(_ key: String, allowEmpty: Bool = false) throws -> String {
-      guard let value = step[key] as? String, allowEmpty || !value.isEmpty else {
-        throw MCPArgumentError(
-          message: "\(context) step \(op) requires a \(allowEmpty ? "" : "non-empty ")string \(key)"
-        )
+    func requireString(_ key: String) throws {
+      guard let value = step[key] as? String, !value.isEmpty else {
+        throw MCPArgumentError(message: "\(context) step \(op) requires a non-empty string \(key)")
       }
-      return value
     }
 
     switch op {
     case "press", "focus":
       try rejectExtra(["role", "label"])
-      _ = try requireString("role")
-      _ = try requireString("label")
+      try requireString("role")
+      try requireString("label")
     case "set":
       try rejectExtra(["role", "label", "value"])
-      _ = try requireString("role")
-      _ = try requireString("label")
-      guard let value = step["value"] as? String else {
+      try requireString("role")
+      try requireString("label")
+      // Unlike select, an empty value is valid: it clears the field.
+      guard step["value"] is String else {
         throw MCPArgumentError(message: "\(context) step set requires string value")
       }
-      _ = value
     case "scroll":
       try rejectExtra(["direction", "pages", "label"])
-      if let directionValue = step["direction"] {
-        guard let direction = directionValue as? String, direction == "up" || direction == "down"
-        else {
-          throw MCPArgumentError(
-            message: "\(context) step scroll direction must be \"up\" or \"down\"")
-        }
-      }
-      if let pagesValue = step["pages"] {
-        guard let pages = numberValue(pagesValue), pages.isFinite, pages > 0 else {
-          throw MCPArgumentError(message: "\(context) step scroll pages must be a positive number")
-        }
-      }
-      if let labelValue = step["label"] {
-        guard let label = labelValue as? String, !label.isEmpty else {
-          throw MCPArgumentError(message: "\(context) step scroll label must be a non-empty string")
-        }
-      }
+      try validateScroll(step, context: "\(context) step scroll")
     case "expect":
       try rejectExtra(["role", "label", "value", "checked", "enabled", "timeoutMs"])
-      _ = try requireString("role")
-      _ = try requireString("label")
+      try requireString("role")
+      try requireString("label")
       if let value = step["value"], !(value is String) {
         throw MCPArgumentError(message: "\(context) step expect value must be a string")
       }
-      if let checked = step["checked"], !(checked is Bool) {
+      if let checked = step["checked"], booleanValue(checked) == nil {
         throw MCPArgumentError(message: "\(context) step expect checked must be a boolean")
       }
       if let timeout = step["timeoutMs"] {
@@ -405,21 +377,17 @@ private struct MCPServer {
           throw MCPArgumentError(message: "\(context) step expect timeoutMs must be 0...10000")
         }
       }
-      if let enabled = step["enabled"], !(enabled is Bool) {
+      if let enabled = step["enabled"], booleanValue(enabled) == nil {
         throw MCPArgumentError(message: "\(context) step expect enabled must be a boolean")
       }
     case "select":
       try rejectExtra(["role", "label", "value"])
-      _ = try requireString("role")
-      _ = try requireString("label")
-      _ = try requireString("value")
+      try requireString("role")
+      try requireString("label")
+      try requireString("value")
     default:
       throw MCPArgumentError(message: "\(context) has unknown op \"\(op)\"")
     }
-  }
-
-  private func executeApps() -> [String: Any] {
-    awaitEngine(["op": "apps"])
   }
 
   private func runEngine(_ payload: [String: Any]) throws -> Data {
@@ -521,11 +489,19 @@ private struct MCPServer {
   }
 
   private func send(_ object: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-    else { return }
-    var line = data
-    line.append(0x0A)
-    try? FileHandle.standardOutput.write(contentsOf: line)
+    do {
+      var line = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+      line.append(0x0A)
+      try FileHandle.standardOutput.write(contentsOf: line)
+    } catch {
+      exitAfterTransportFailure("cannot send a response: \(error)")
+    }
+  }
+
+  /// Stops serving: acting on more requests is unsafe when their replies cannot be delivered.
+  private func exitAfterTransportFailure(_ message: String) -> Never {
+    logToStandardError("MCP server: \(message)")
+    exit(1)
   }
 }
 
@@ -538,10 +514,15 @@ func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: S
 }
 
 func integerValue(_ value: Any) -> Int? {
-  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+  numberValue(value).flatMap { Int(exactly: $0) }
+}
+
+/// Accepts JSON true and false only. `as? Bool` would also accept the numbers 0 and 1.
+func booleanValue(_ value: Any) -> Bool? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
     return nil
   }
-  return Int(exactly: number.doubleValue)
+  return number.boolValue
 }
 
 func numberValue(_ value: Any) -> Double? {

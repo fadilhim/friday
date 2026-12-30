@@ -64,7 +64,7 @@ const owned = chrome.storage.session
 const attachments = new Map();
 /** @type {Map<number, {token: string, objectId: string}>} */
 const snapshots = new Map();
-/** @type {Map<number, {type: string, message: string, url: string}[]>} */
+/** @type {Map<number, {type: string, message: string, url: string, dismissed: boolean}[]>} */
 const dialogs = new Map();
 /**
  * The latest main-frame document of each Friday tab. It comes from webNavigation, which keeps
@@ -321,8 +321,8 @@ async function onSnapshot(tabId, objectId, body, ...args) {
 /** A method caller for the element behind `ref`, valid only for the latest snapshot. */
 function element(/** @type {number} */ tabId, /** @type {string} */ ref) {
   const snapshot = snapshots.get(tabId);
-  const [token, index] = ref.split("-");
-  if (!snapshot || snapshot.token !== token || !/^\d+$/.test(index ?? "")) throw new Refusal(STALE);
+  const [, token, index] = /^([^-]+)-(\d+)$/.exec(ref) ?? [];
+  if (!snapshot || snapshot.token !== token) throw new Refusal(STALE);
   return (/** @type {string} */ method, /** @type {unknown[]} */ ...args) =>
     onSnapshot(
       tabId,
@@ -417,9 +417,9 @@ async function navigate(/** @type {Request} */ request) {
       throw new Refusal("cannot open a tab: open a Chrome window first");
     });
     tabId = /** @type {number} */ (tab.id);
-    await adopt(tabId);
   }
   try {
+    if (created) await adopt(tabId);
     // A cancel while the tab was being created could not release it yet.
     if (created && cancels !== cancelsBefore) throw new Released();
     await (created
@@ -480,11 +480,12 @@ async function snapshot(/** @type {number} */ tabId, /** @type {SiteRules} */ ru
   if (previous) {
     await cdp(tabId, "Runtime.releaseObject", { objectId: previous.objectId }).catch(() => {});
   }
-  const { result } = await cdp(tabId, "Runtime.callFunctionOn", {
+  const { result, exceptionDetails } = await cdp(tabId, "Runtime.callFunctionOn", {
     functionDeclaration: snapshotPage.toString(),
     executionContextId,
     arguments: [{ value: token }, { value: SNAPSHOT_CHARS }],
   });
+  if (exceptionDetails) throw new Refusal("the page could not be inspected");
   const content = await onSnapshot(tabId, result.objectId, "return this.result;");
   const after = await allowedFrame(tabId, rules);
   if (after.loaderId !== frame.loaderId || siteDenial(content.url, rules)) {
@@ -672,7 +673,12 @@ async function close(/** @type {number} */ tabId, /** @type {Request} */ request
 
 const tabTools = { read, click, type, scroll, screenshot, close };
 
-/** One request at a time per tab. @type {Map<number, Promise<unknown>>} */
+/**
+ * One request at a time per tab: when the last queued one ends. Holds no results, which can be
+ * whole screenshots.
+ *
+ * @type {Map<number, Promise<void>>}
+ */
 const queues = new Map();
 
 /** @returns {Promise<object>} */
@@ -696,19 +702,21 @@ async function handle(/** @type {Request} */ request) {
     return tabTools[/** @type {keyof typeof tabTools} */ (method)](tabId, request);
   };
   const next = (queues.get(tabId) ?? Promise.resolve()).then(run);
-  queues.set(
-    tabId,
-    next.catch(() => {}),
-  );
+  const forgetQueue = () => {
+    // A later request may already be waiting behind this one.
+    if (queues.get(tabId) === ended) queues.delete(tabId);
+  };
+  const ended = next.then(forgetQueue, forgetQueue);
+  queues.set(tabId, ended);
   return next;
 }
 
-/** Dialogs dismissed since the last reply, with text only from allowed sites. */
+/** Dialogs handled since the last reply, with text only from allowed sites. */
 function takeDialogs(/** @type {number} */ tabId, /** @type {SiteRules} */ rules) {
   const seen = dialogs.get(tabId);
   dialogs.delete(tabId);
-  return seen?.map(({ type, message, url }) =>
-    siteDenial(url, rules) ? { type, dismissed: true } : { type, message, dismissed: true },
+  return seen?.map(({ type, message, url, dismissed }) =>
+    siteDenial(url, rules) ? { type, dismissed } : { type, message, dismissed },
   );
 }
 
@@ -717,8 +725,8 @@ async function answer(/** @type {Request} */ request) {
   try {
     const result = await handle(request);
     const tabId = "tabId" in result ? /** @type {number} */ (result.tabId) : undefined;
-    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
-    reply = { id: request.id, ok: true, result: { ...result, dialogs: dismissed } };
+    const seen = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
+    reply = { id: request.id, ok: true, result: { ...result, dialogs: seen } };
   } catch (error) {
     // Chrome's own messages can name URLs.
     let message =
@@ -731,8 +739,13 @@ async function answer(/** @type {Request} */ request) {
       message += ". The action may have happened: check the page before trying again";
     }
     const { tabId } = request.params;
-    const dismissed = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
-    if (dismissed) message += ` (dismissed ${dismissed.map((d) => d.type).join(", ")} dialog)`;
+    const seen = tabId === undefined ? undefined : takeDialogs(tabId, request.rules);
+    if (seen) {
+      const notes = seen.map(
+        (d) => `${d.dismissed ? "dismissed" : "could not dismiss"} ${d.type} dialog`,
+      );
+      message += ` (${notes.join(", ")})`;
+    }
     reply = { id: request.id, ok: false, error: message };
   }
   return reply;
@@ -745,13 +758,29 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (tabId === undefined) return;
   const event = /** @type {any} */ (params);
   if (method === "Page.javascriptDialogOpening") {
-    const list = dialogs.get(tabId) ?? [];
-    list.push({ type: event.type, message: String(event.message).slice(0, 200), url: event.url });
-    dialogs.set(tabId, list.slice(-5));
-    // Dismiss, never accept.
-    void cdp(tabId, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    void dismissDialog(tabId, {
+      type: event.type,
+      message: String(event.message).slice(0, 200),
+      url: event.url,
+    });
   }
 });
+
+/**
+ * Dismisses a dialog, never accepts it, and records it once Chrome has answered.
+ *
+ * @param {number} tabId
+ * @param {{type: string, message: string, url: string}} dialog
+ */
+async function dismissDialog(tabId, dialog) {
+  const dismissed = await cdp(tabId, "Page.handleJavaScriptDialog", { accept: false }).then(
+    () => true,
+    () => false,
+  );
+  // The tab may have closed or been released meanwhile.
+  if (!(await owned).has(tabId)) return;
+  dialogs.set(tabId, [...(dialogs.get(tabId) ?? []), { ...dialog, dismissed }].slice(-5));
+}
 
 /** How often the user pressed Cancel. */
 let cancels = 0;

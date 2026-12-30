@@ -26,18 +26,12 @@ package struct ExecutionPolicy: Sendable {
   package let maxActions: Int
   package let auditPath: String?
 
-  package var readOnly: Bool { writeAccess == .readOnly }
   package var allowsWrites: Bool { writeAccess != .readOnly }
-  package var actionsUnlimited: Bool { maxActions == Int.max }
 
-  /// Accepts only policy flags. Defaults to read-only, matching the MCP server.
-  package init(arguments: [String]) throws {
-    try self.init(arguments: arguments, defaultReadOnly: true)
-  }
-
-  /// Parses policy flags. With `defaultReadOnly: false` the absent-permission default
-  /// is the legacy unrestricted CLI behavior; explicit flags still restrict it.
-  package init(arguments: [String], defaultReadOnly: Bool) throws {
+  /// Parses policy flags, read-only by default like the MCP server. With
+  /// `defaultReadOnly: false` the absent-permission default is the legacy unrestricted CLI
+  /// behavior; explicit flags still restrict it.
+  package init(arguments: [String], defaultReadOnly: Bool = true) throws {
     var write = false
     var readOnly = false
     var allowScreenshot = false
