@@ -215,9 +215,7 @@ package func executeBrowser(_ request: BrowserRequest, policy: ExecutionPolicy) 
     case .navigate, .scroll, .close:
       acts = true
     case .screenshot:
-      guard policy.allowsScreenshots else {
-        throw CLIError("policy denies screenshots (pass --allow-screenshot)")
-      }
+      try requireScreenshotPermission(policy: policy)
       acts = false
     case .tabs, .read:
       acts = false
@@ -228,9 +226,7 @@ package func executeBrowser(_ request: BrowserRequest, policy: ExecutionPolicy) 
         throw CLIError("url must be an http or https URL", code: 2)
       }
     }
-    if acts, policy.maxActions < 1 {
-      throw CLIError("action budget exceeded: 1 requested, --max-actions is \(policy.maxActions)")
-    }
+    if acts { try enforceBudget(count: 1, policy: policy) }
 
     let dryRun = policy.dryRun && (acts || request.op == .screenshot)
     if dryRun, request.op == .navigate, let url = request.url {
