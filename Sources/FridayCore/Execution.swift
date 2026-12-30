@@ -379,15 +379,7 @@ private func executeRequest(
     }
     try requireScreenshotPermission(policy: policy)
     if policy.dryRun {
-      let expanded = (rawPath as NSString).expandingTildeInPath
-      let url = URL(fileURLWithPath: expanded)
-      let directory = url.deletingLastPathComponent()
-      guard FileManager.default.fileExists(atPath: directory.path) else {
-        throw CLIError("output directory does not exist: \(directory.path)", code: 2)
-      }
-      guard url.pathExtension.lowercased() == "png" else {
-        throw CLIError("--out must end in .png", code: 2)
-      }
+      let url = try screenshotOutputURL(rawPath)
       let outcome = ScreenshotOutcome(
         path: url.path, window: title, windowNumber: 0, width: 0, height: 0, bytes: 0,
         dryRun: true)
@@ -563,6 +555,7 @@ private func runExpect(_ step: Step, window: ResolvedWindow) throws -> StepResul
     try verifyWindow(window)
     do {
       let target = try resolveTarget(in: window.element, role: role, label: label)
+      lastNotFound = nil
       if step.value != nil || step.checked != nil {
         guard !isSecure(target.element) else {
           throw CLIError(
