@@ -26,9 +26,7 @@ package struct ExecutionPolicy: Sendable {
   package let maxActions: Int
   package let auditPath: String?
 
-  package var readOnly: Bool { writeAccess == .readOnly }
   package var allowsWrites: Bool { writeAccess != .readOnly }
-  package var actionsUnlimited: Bool { maxActions == Int.max }
 
   /// Parses policy flags, read-only by default like the MCP server. With
   /// `defaultReadOnly: false` the absent-permission default is the legacy unrestricted CLI
