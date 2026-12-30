@@ -667,6 +667,66 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(path.exists())
 
 
+# Stands in for `claude` and `codex`, on the config files the real ones keep under HOME.
+# FRIDAY_STUB_REJECT makes `mcp add` fail when that argument is present.
+STUB_CLI = r"""
+import json, os, sys
+from pathlib import Path
+
+cli, args = Path(sys.argv[0]).name, sys.argv[1:]
+with open(os.environ["FRIDAY_STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps([cli] + args) + "\n")
+home = Path(os.environ["HOME"])
+config = home / (".claude.json" if cli == "claude" else ".codex/config.toml")
+text = config.read_text() if config.exists() else ""
+
+def fail(message, code=1):
+    sys.exit(print(message, file=sys.stderr) or code)
+
+def save(entry):
+    if cli == "claude":
+        root = json.loads(text or "{}")
+        servers = root.setdefault("mcpServers", {})
+        servers.pop("friday", None)
+        if entry:
+            servers["friday"] = {"type": "stdio", **entry, "env": {}}
+        config.write_text(json.dumps(root))
+    else:
+        config.parent.mkdir(exist_ok=True)
+        lines = [f"{key} = {json.dumps(value)}" for key, value in (entry or {}).items()]
+        config.write_text("\n".join(["[mcp_servers.friday]", *lines, ""]) if entry else "")
+
+if cli == "claude":
+    current = json.loads(text or "{}").get("mcpServers", {}).get("friday")
+    scope = ["--scope", "user"]
+else:
+    pairs = [line.split(" = ", 1) for line in text.splitlines() if " = " in line]
+    current = {key: json.loads(value) for key, value in pairs}
+    scope = []
+add = ["mcp", "add", *scope, "friday", "--"]
+
+if cli == "codex" and args == ["mcp", "get", "--json", "friday"]:
+    if not current:
+        fail("Error: No MCP server named 'friday' found.")
+    transport = {"type": "stdio", "command": current["command"], "args": current["args"]}
+    print(json.dumps({"name": "friday", "transport": transport}))
+elif args[: len(add)] == add:
+    # Codex replaces an existing entry; Claude refuses.
+    if cli == "claude" and current:
+        fail("MCP server friday already exists in user config")
+    if os.environ.get("FRIDAY_STUB_REJECT") in args:
+        fail("rejected by the stub")
+    command, *arguments = args[len(add) :]
+    save({"command": command, "args": arguments})
+elif args == ["mcp", "remove", *scope, "friday"]:
+    if not current:
+        fail("No MCP server found")
+    save(None)
+else:
+    fail("unexpected stub call", 2)
+"""
+
+
 class SetupTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
@@ -676,83 +736,22 @@ class SetupTestCase(unittest.TestCase):
         self.home.mkdir()
         self.bin_dir = base / "bin"
         self.bin_dir.mkdir()
-        self.stub_state = base / "stub-state.json"
         self.stub_log = base / "stub-log.jsonl"
-        self.stub_state.write_text("{}", encoding="utf-8")
         self.stub_log.write_text("", encoding="utf-8")
-        self.write_stub_cli("claude")
-        self.write_stub_cli("codex")
+        for name in ("claude", "codex"):
+            stub = self.bin_dir / name
+            stub.write_text(f"#!{sys.executable}\n{STUB_CLI}", encoding="utf-8")
+            stub.chmod(0o755)
         self.binary = find_binary()
         self.env = {
             **os.environ,
             "HOME": str(self.home),
             "PATH": f"{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
-            "FRIDAY_STUB_STATE": str(self.stub_state),
             "FRIDAY_STUB_LOG": str(self.stub_log),
         }
-
-    def write_stub_cli(self, name: str) -> None:
-        script = f"""#!{sys.executable}
-import json, os, sys
-from pathlib import Path
-cli = Path(sys.argv[0]).name
-args = sys.argv[1:]
-log = Path(os.environ["FRIDAY_STUB_LOG"])
-with log.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps([cli] + args) + "\\n")
-state_path = Path(os.environ["FRIDAY_STUB_STATE"])
-clients = json.loads(state_path.read_text())
-state = clients.setdefault(cli, {{}})
-def save():
-    state_path.write_text(json.dumps(clients))
-if args[:2] == ["mcp", "get"]:
-    name = args[-1]
-    if name not in state:
-        sys.stderr.write("No MCP server found\\n")
-        sys.exit(1)
-    entry = state[name]
-    if "--json" in args:
-        print(json.dumps({{"name": name, "transport": {{"type": "stdio", "command": entry["command"], "args": entry["args"]}}}}))
-    else:
-        print(f"{{name}}:\\n  Scope: User config\\n  Type: stdio\\n  Command: {{entry['command']}}\\n  Args: {{' '.join(entry['args'])}}")
-    sys.exit(0)
-if args[:2] == ["mcp", "add"]:
-    rest = args[2:]
-    i = 0
-    if rest[:1] == ["--scope"]:
-        i = 2
-    name = rest[i]
-    if rest[i + 1] != "--":
-        sys.stderr.write("missing --\\n")
-        sys.exit(2)
-    command = rest[i + 2]
-    command_args = rest[i + 3:]
-    # Codex replaces an existing entry; Claude refuses.
-    if name in state and cli == "claude":
-        sys.stderr.write("already exists\\n")
-        sys.exit(1)
-    state[name] = {{"command": command, "args": command_args}}
-    save()
-    print("added")
-    sys.exit(0)
-if args[:2] == ["mcp", "remove"]:
-    rest = args[2:]
-    if rest[:1] == ["--scope"]:
-        rest = rest[2:]
-    name = rest[0]
-    if name not in state:
-        sys.stderr.write("No MCP server found\\n")
-        sys.exit(1)
-    del state[name]
-    save()
-    print("removed")
-    sys.exit(0)
-sys.stderr.write("unexpected stub call\\n")
-sys.exit(2)
-"""
-        path = self.bin_dir / name
-        path.write_text(script, encoding="utf-8")
-        path.chmod(0o755)
+        # Either would point setup at the developer's real config instead of HOME.
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            self.env.pop(name, None)
 
     def run_setup(self, *args: str, cwd: Path | None = None, check: bool = False) -> subprocess.CompletedProcess:
         result = subprocess.run(
@@ -774,9 +773,14 @@ sys.exit(2)
         lines = self.stub_log.read_text(encoding="utf-8").splitlines()
         return [json.loads(line) for line in lines if line.strip()]
 
-    def stub_state_data(self, client: str) -> dict:
-        """The servers registered with one stub client."""
-        return json.loads(self.stub_state.read_text(encoding="utf-8")).get(client, {})
+    def registered(self, client: str) -> dict | None:
+        """The friday entry in one client's config file."""
+        if client == "codex":
+            lines = (self.home / ".codex/config.toml").read_text(encoding="utf-8").splitlines()
+            pairs = [line.split(" = ", 1) for line in lines if " = " in line]
+            return {key: json.loads(value) for key, value in pairs} or None
+        path = self.home / (".claude.json" if client == "claude" else ".cursor/mcp.json")
+        return json.loads(path.read_text(encoding="utf-8"))["mcpServers"].get("friday")
 
     def assert_binary(self, command: str) -> None:
         # Foundation may spell /private/tmp as /tmp.
@@ -907,12 +911,13 @@ sys.exit(2)
 
         forced = self.run_setup("claude", "--allow-screenshot", *SITE_FLAGS, "--force", check=True)
         self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
-        state = self.stub_state_data("claude")
-        self.assertEqual(state["friday"]["args"], ["mcp", "--allow-screenshot", *SITE_FLAGS])
+        self.assertEqual(
+            self.registered("claude")["args"], ["mcp", "--allow-screenshot", *SITE_FLAGS]
+        )
 
         removed = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
-        self.assertNotIn("friday", self.stub_state_data("claude"))
+        self.assertIsNone(self.registered("claude"))
 
         absent = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(absent)[0]["action"], "absent")
@@ -932,11 +937,65 @@ sys.exit(2)
 
         removed = self.run_setup("remove", "codex", check=True)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
-        self.assertNotIn("friday", self.stub_state_data("codex"))
-        probes = [call for call in self.stub_calls() if call[:3] == ["codex", "mcp", "get"]]
-        self.assertTrue(probes)
-        for probe in probes:
-            self.assertIn("--json", probe)
+        self.assertIsNone(self.registered("codex"))
+        self.assertIn(["codex", "mcp", "get", "--json", "friday"], self.stub_calls())
+
+    def test_codex_force_replaces_in_one_write(self) -> None:
+        self.run_setup("codex", check=True)
+        self.assertNotEqual(self.run_setup("codex", "--allow-screenshot").returncode, 0)
+        self.assertEqual(self.registered("codex")["args"], ["mcp"])
+
+        forced = self.run_setup("codex", "--allow-screenshot", "--force", check=True)
+        self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
+        self.assertEqual(self.registered("codex")["args"], ["mcp", "--allow-screenshot"])
+        self.assertNotIn(["codex", "mcp", "remove", "friday"], self.stub_calls())
+
+    def test_claude_failed_replacement_restores_the_previous_entry(self) -> None:
+        self.run_setup("claude", "--audit", "/tmp/my audit.jsonl", check=True)
+        before = self.registered("claude")
+        self.env["FRIDAY_STUB_REJECT"] = "--allow-screenshot"
+        failed = self.run_setup("claude", "--allow-screenshot", "--force")
+        self.assertGreater(failed.returncode, 0)
+        self.assertIn("restored", failed.stdout + failed.stderr)
+        self.assertIn(["claude", "mcp", "remove", "--scope", "user", "friday"], self.stub_calls())
+        self.assertEqual(self.registered("claude"), before)
+
+    def test_force_refuses_to_drop_other_client_settings(self) -> None:
+        self.run_setup("claude", check=True)
+        self.run_setup("codex", check=True)
+        claude = self.home / ".claude.json"
+        root = json.loads(claude.read_text())
+        root["mcpServers"]["friday"]["env"] = {"KEY": "value"}
+        claude.write_text(json.dumps(root))
+        codex = self.home / ".codex/config.toml"
+        codex.write_text(codex.read_text() + "startup_timeout_sec = 20\n")
+        for target, path, setting in [
+            ("claude", claude, "env"),
+            ("codex", codex, "startup_timeout_sec"),
+        ]:
+            with self.subTest(target=target):
+                before = path.read_text()
+                refused = self.run_setup(target, "--allow-screenshot", "--force")
+                self.assertGreater(refused.returncode, 0)
+                self.assertIn(setting, refused.stdout + refused.stderr)
+                self.assertEqual(path.read_text(), before)
+
+    def test_client_arguments_with_spaces_are_recognized(self) -> None:
+        for target in ("claude", "codex"):
+            with self.subTest(target=target):
+                flags = ("--audit", "/tmp/my audit.jsonl")
+                self.run_setup(target, *flags, check=True)
+                self.assertEqual(self.registered(target)["args"], ["mcp", *flags])
+                again = self.run_setup(target, *flags, check=True)
+                self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
+
+    def test_claude_setup_ignores_entries_in_other_scopes(self) -> None:
+        local = {"/some/project": {"mcpServers": {"friday": {"command": "/other", "args": []}}}}
+        claude = self.home / ".claude.json"
+        claude.write_text(json.dumps({"projects": local}))
+        added = self.run_setup("claude", check=True)
+        self.assertEqual(self.json_lines(added)[0]["action"], "added")
+        self.assertEqual(json.loads(claude.read_text())["projects"], local)
 
     def test_t3_emits_only_tool_payload(self) -> None:
         added = self.run_setup("t3", check=True)
