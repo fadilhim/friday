@@ -30,15 +30,11 @@ func stringAttribute(_ node: AXUIElement, _ name: CFString) -> String? {
 }
 
 func numberAttribute(_ node: AXUIElement, _ name: CFString) -> Double? {
-  guard let value = attribute(node, name) else { return nil }
-  if let number = value as? NSNumber { return number.doubleValue }
-  return nil
+  (attribute(node, name) as? NSNumber)?.doubleValue
 }
 
 func boolAttribute(_ node: AXUIElement, _ name: CFString) -> Bool? {
-  guard let value = attribute(node, name) else { return nil }
-  if let number = value as? NSNumber { return number.boolValue }
-  return nil
+  (attribute(node, name) as? NSNumber)?.boolValue
 }
 
 var axRoleAttribute: CFString { kAXRoleAttribute as CFString }
@@ -50,7 +46,6 @@ var axValueAttribute: CFString { kAXValueAttribute as CFString }
 var axChildrenAttribute: CFString { kAXChildrenAttribute as CFString }
 var axEnabledAttribute: CFString { kAXEnabledAttribute as CFString }
 var axFocusedAttribute: CFString { kAXFocusedAttribute as CFString }
-var axSelectedAttribute: CFString { kAXSelectedAttribute as CFString }
 var axWindowNumberAttribute: CFString { "AXWindowNumber" as CFString }
 
 /// Role aliases accepted on the command line, so callers do not need the AX prefix.
@@ -116,17 +111,6 @@ package struct Node: Encodable, Sendable {
   package var value: String?
   package var enabled: Bool?
   package var children: [Node]?
-
-  init(
-    role: String, label: String? = nil, value: String? = nil, enabled: Bool? = nil,
-    children: [Node]? = nil
-  ) {
-    self.role = role
-    self.label = label
-    self.value = value
-    self.enabled = enabled
-    self.children = children
-  }
 }
 
 private func trimmed(_ text: String, limit: Int = 120) -> String {
@@ -195,7 +179,6 @@ func collectNodes(_ root: AXUIElement, limit: Int = 5000) -> CollectedNodes {
   var truncated = false
 
   func visit(_ node: AXUIElement) {
-    if truncated { return }
     guard visited < limit else {
       truncated = true
       return
@@ -248,8 +231,7 @@ package func resolveTarget(
   guard !matches.isEmpty else {
     let nearby = all.compactMap { candidate -> String? in
       guard normalizedRole(role(of: candidate)) == normalized else { return nil }
-      guard let text = label(of: candidate) else { return nil }
-      return "\(text)"
+      return label(of: candidate)
     }
     let hint =
       nearby.isEmpty
@@ -299,7 +281,6 @@ package func setValue(
   }
   if original == value { return "existing" }
 
-  // Direct value writes replace the whole field and need no focus.
   _ = AXUIElementSetAttributeValue(element, axValueAttribute, value as CFString)
   let afterValueWrite = observedValue(element)
   if afterValueWrite == value { return "AXValue" }
@@ -362,7 +343,7 @@ package func setValue(
 /// application-level focused element, so that check applies only when available.
 func isFocused(_ element: AXUIElement, window: ResolvedWindow) -> Bool {
   guard boolAttribute(element, axFocusedAttribute) == true else { return false }
-  let app = applicationElement(window.pid)
+  let app = AXUIElementCreateApplication(window.pid)
   if let appFocused = axElement(attribute(app, kAXFocusedUIElementAttribute as CFString)) {
     return CFEqual(appFocused, element)
   }

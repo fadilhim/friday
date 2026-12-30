@@ -13,7 +13,6 @@ package struct ResolvedWindow {
   package let pid: pid_t
   package let title: String
   package let number: Int?
-  package let frame: CGRect?
   package let element: AXUIElement
 }
 
@@ -21,10 +20,6 @@ package func requireAccessibility() throws {
   guard AXIsProcessTrusted() else {
     throw CLIError("Accessibility permission is not granted for this process", code: 3)
   }
-}
-
-package func applicationElement(_ pid: pid_t) -> AXUIElement {
-  AXUIElementCreateApplication(pid)
 }
 
 func windowTitle(_ window: AXUIElement) -> String {
@@ -96,7 +91,7 @@ package func resolveWindow(pid: pid_t, title wanted: String) throws -> ResolvedW
   guard !wantedTitle.isEmpty else {
     throw CLIError("--window must be an exact window title", code: 2)
   }
-  let app = applicationElement(pid)
+  let app = AXUIElementCreateApplication(pid)
   var lastTitles: [String] = []
   for attempt in 0...10 {
     let windows =
@@ -110,7 +105,7 @@ package func resolveWindow(pid: pid_t, title wanted: String) throws -> ResolvedW
     if matches.count == 1, let window = matches.first?.element {
       return ResolvedWindow(
         pid: pid, title: wantedTitle, number: windowNumber(window, pid: pid),
-        frame: windowFrame(window), element: window)
+        element: window)
     }
     if attempt < 10 { Thread.sleep(forTimeInterval: 0.1) }
   }
@@ -122,7 +117,6 @@ package func resolveWindow(pid: pid_t, title wanted: String) throws -> ResolvedW
       offScreen: hasOffScreenWindow(pid: pid, title: wantedTitle)))
 }
 
-/// Says why a window lookup probably failed.
 func windowNotFoundMessage(
   title: String, pid: pid_t, available: [String], screenLocked: Bool, appHidden: Bool,
   offScreen: Bool
@@ -173,7 +167,8 @@ package func runningApps() -> [AppInfo] {
   let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
   return apps.compactMap { app in
     let windows =
-      (attribute(applicationElement(app.processIdentifier), kAXWindowsAttribute as CFString)
+      (attribute(
+        AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute as CFString)
         as? [AXUIElement]) ?? []
     let titles = windows.map { windowTitle($0) }
     guard !titles.isEmpty else { return nil }
