@@ -12,28 +12,6 @@ package struct Step: Codable, Sendable {
   package var timeoutMs: Double?
   package var checked: Bool?
   package var enabled: Bool?
-
-  package init(
-    op: String,
-    role: String? = nil,
-    label: String? = nil,
-    value: String? = nil,
-    direction: String? = nil,
-    pages: Double? = nil,
-    timeoutMs: Double? = nil,
-    checked: Bool? = nil,
-    enabled: Bool? = nil
-  ) {
-    self.op = op
-    self.role = role
-    self.label = label
-    self.value = value
-    self.direction = direction
-    self.pages = pages
-    self.timeoutMs = timeoutMs
-    self.checked = checked
-    self.enabled = enabled
-  }
 }
 
 package struct StepResult: Encodable, Sendable {
@@ -130,7 +108,6 @@ private func requireWindowTitle(_ request: ExecutionRequest) throws -> String {
 private func isMutating(_ op: String) -> Bool {
   switch op {
   case "press", "focus", "set", "scroll", "select": return true
-  case "expect": return false
   default: return false
   }
 }
@@ -157,46 +134,30 @@ private func validateScroll(direction: String?, pages: Double?) throws -> (Strin
 
 private func validateStep(_ step: Step) throws {
   switch step.op {
-  case "press", "focus":
+  case "press", "focus", "set", "select", "expect":
     guard let role = step.role, !role.isEmpty, let label = step.label, !label.isEmpty else {
       throw CLIError("\(step.op) requires role and label", code: 2)
     }
-  case "set":
-    guard let role = step.role, !role.isEmpty, let label = step.label, !label.isEmpty else {
-      throw CLIError("set requires role and label", code: 2)
-    }
-    guard step.value != nil else { throw CLIError("set requires value", code: 2) }
-  case "select":
-    guard let role = step.role, !role.isEmpty, let label = step.label, !label.isEmpty else {
-      throw CLIError("select requires role and label", code: 2)
-    }
-    guard let value = step.value, !value.isEmpty else {
+    if step.op == "set", step.value == nil { throw CLIError("set requires value", code: 2) }
+    if step.op == "select", step.value?.isEmpty ?? true {
       throw CLIError("select requires value", code: 2)
     }
+    if step.op == "expect" { _ = try expectTimeoutMs(step) }
   case "scroll":
     _ = try validateScroll(direction: step.direction, pages: step.pages)
     if let label = step.label, label.isEmpty {
       throw CLIError("scroll label must not be empty", code: 2)
     }
-  case "expect":
-    guard let role = step.role, !role.isEmpty, let label = step.label, !label.isEmpty else {
-      throw CLIError("expect requires role and label", code: 2)
-    }
-    _ = try expectTimeoutMs(step)
   default:
     throw CLIError("unknown op \"\(step.op)\"", code: 2)
   }
 }
 
-private func enforceBudget(count: Int, policy: ExecutionPolicy) throws {
+func enforceBudget(count: Int, policy: ExecutionPolicy) throws {
   guard count <= policy.maxActions else {
     throw CLIError(
       "action budget exceeded: \(count) requested, --max-actions is \(policy.maxActions)")
   }
-}
-
-private func bundleIdentifier(for pid: pid_t) -> String? {
-  NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
 }
 
 private func requireWritePermission(policy: ExecutionPolicy, pid: pid_t) throws {
@@ -204,7 +165,7 @@ private func requireWritePermission(policy: ExecutionPolicy, pid: pid_t) throws 
     throw CLIError("policy denies write actions (read-only)")
   }
   if policy.writeAccess == .allowList {
-    let bundle = bundleIdentifier(for: pid)
+    let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     guard policy.allowsWrites(forBundle: bundle) else {
       let described = bundle ?? "(unknown)"
       let allowed =
@@ -216,7 +177,7 @@ private func requireWritePermission(policy: ExecutionPolicy, pid: pid_t) throws 
   }
 }
 
-private func requireScreenshotPermission(policy: ExecutionPolicy) throws {
+func requireScreenshotPermission(policy: ExecutionPolicy) throws {
   guard policy.allowsScreenshots else {
     throw CLIError("policy denies screenshots (pass --allow-screenshot)")
   }
@@ -284,38 +245,18 @@ private func executeRequest(
     try audit?.append(AuditEvent(event: .result, op: request.op, pid: pid))
     return output
 
-  case "act":
+  case "act", "batch":
     let pid = try requirePID(request)
     let title = try requireWindowTitle(request)
-    guard let step = request.step else { throw CLIError("missing --step", code: 2) }
-    try validateStep(step)
-    try enforceBudget(count: 1, policy: policy)
-    if isMutating(step.op) {
-      try requireWritePermission(policy: policy, pid: pid)
+    let steps: [Step]
+    if request.op == "act" {
+      guard let step = request.step else { throw CLIError("missing --step", code: 2) }
+      steps = [step]
+    } else {
+      guard let batch = request.steps else { throw CLIError("missing --steps", code: 2) }
+      guard !batch.isEmpty else { throw CLIError("steps must not be empty", code: 2) }
+      steps = batch
     }
-    let foreground = request.foreground ?? false
-    try refuseInterruptingSteps([step], targetIsFrontmost: false, foreground: foreground)
-    if policy.dryRun {
-      let outcome = BatchOutcome(
-        completed: 0, total: 1,
-        steps: [plannedStepResult(step)], error: nil, dryRun: true)
-      let output = try encodeJSON(outcome)
-      try audit?.append(
-        AuditEvent(event: .result, op: request.op, pid: pid, changed: false, dryRun: true))
-      return output
-    }
-    try requireAccessibility()
-    let window = try resolveWindow(pid: pid, title: title)
-    try refuseInterruptingSteps(
-      [step], targetIsFrontmost: isFrontmost(pid), foreground: foreground)
-    let outcome = try runBatch([step], window: window, foreground: foreground, audit: audit)
-    return try encodeJSON(outcome)
-
-  case "batch":
-    let pid = try requirePID(request)
-    let title = try requireWindowTitle(request)
-    guard let steps = request.steps else { throw CLIError("missing --steps", code: 2) }
-    guard !steps.isEmpty else { throw CLIError("steps must not be empty", code: 2) }
     for step in steps { try validateStep(step) }
     try enforceBudget(count: steps.count, policy: policy)
     if steps.contains(where: { isMutating($0.op) }) {
@@ -401,11 +342,9 @@ private func executeRequest(
 }
 
 private func plannedStepResult(_ step: Step) -> StepResult {
-  var result = StepResult(
-    op: step.op, role: step.role.map(normalizedRole), label: step.label)
-  result.method = "dry-run"
-  result.changed = false
-  return result
+  StepResult(
+    op: step.op, role: step.role.map(normalizedRole), label: step.label, method: "dry-run",
+    changed: false)
 }
 
 /// Runs steps sequentially. Stops at the first failure and never retries an action.
