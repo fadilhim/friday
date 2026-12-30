@@ -61,21 +61,63 @@ jobs:
           fi
 
   analyze-swift:
-    name: Analyze (swift)
+    name: Analyze (swift)${{ matrix.runner == 'macos-15' && ' arm64 benchmark' || '' }}
     needs: swift-changes
     # Also runs when detection was skipped (non-PR events) or failed.
     if: ${{ !cancelled() && needs.swift-changes.outputs.unchanged != 'true' }}
-    runs-on: macos-15-intel
+    # TEMPORARY benchmark: PRs also analyze on Apple Silicon (macos-15), without uploading results.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15-intel", "macos-15"]' || '["macos-15-intel"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      - name: Log benchmark environment
+        run: |
+          uname -m
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - id: init
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: swift
           build-mode: manual
       - run: swift build
-      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      - id: analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: /language:swift
+          upload: ${{ matrix.runner == 'macos-15' && 'never' || 'always' }}
+      - name: Report benchmark coverage
+        env:
+          CODEQL_VERSION: ${{ steps.init.outputs.codeql-version }}
+          DATABASES: ${{ steps.analyze.outputs.db-locations }}
+          SARIF_DIR: ${{ steps.analyze.outputs.sarif-output }}
+        # Compares files built by `swift build` (Sources) with those in the CodeQL source archive.
+        run: |
+          set -o pipefail
+          export LC_ALL=C
+          database=$(jq -er .swift <<< "$DATABASES")
+          git ls-files 'Sources/*.swift' | sort > "$RUNNER_TEMP/expected.txt"
+          unzip -Z1 "$database/src.zip" | sed -n "s|^${GITHUB_WORKSPACE#/}/\(Sources/.*\.swift\)\$|\1|p" | sort -u > "$RUNNER_TEMP/extracted.txt"
+          {
+            echo "### Swift CodeQL on ${{ matrix.runner }} ($(uname -m)), CodeQL $CODEQL_VERSION"
+            echo '```'
+            echo "expected Sources files: $(wc -l < "$RUNNER_TEMP/expected.txt")"
+            echo "extracted Sources files: $(wc -l < "$RUNNER_TEMP/extracted.txt")"
+            echo 'missing files:'
+            comm -23 "$RUNNER_TEMP/expected.txt" "$RUNNER_TEMP/extracted.txt"
+            echo 'metrics:'
+            jq -r '.runs[].properties.metricResults[]? | "\(.ruleId // .rule.id): \(.value)"' "$SARIF_DIR/swift.sarif" | sort
+            echo 'rules run:'
+            jq '[.runs[].tool | (.driver, .extensions[]?).rules[]?.id] | unique | length' "$SARIF_DIR/swift.sarif"
+            echo 'results:'
+            jq -r '.runs[].results[] | "\(.ruleId) \(.locations[0].physicalLocation | "\(.artifactLocation.uri):\(.region.startLine)")"' "$SARIF_DIR/swift.sarif" | sort
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
