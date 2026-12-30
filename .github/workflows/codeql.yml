@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, javascript-typescript, python, swift]
-    runs-on: ${{ matrix.language == 'swift' && 'macos-15-intel' || 'ubuntu-latest' }}
+        language: [actions, javascript-typescript, python]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -26,9 +26,56 @@ jobs:
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
-      - if: matrix.language == 'swift'
-        run: swift build
+          build-mode: none
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: /language:${{ matrix.language }}
+
+  # Sets unchanged=true only when a PR provably leaves every Swift analysis input alone.
+  swift-changes:
+    name: Detect Swift changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      unchanged: ${{ steps.diff.outputs.unchanged }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # PR merge commit and both parents
+      - id: diff
+        # HEAD^1 is the base branch. --no-renames reports a move out of these paths as a deletion.
+        # git diff --quiet exits 0 only for "no changes"; changes and errors both leave Swift enabled.
+        run: |
+          if git rev-parse --verify --quiet 'HEAD^2' &&
+            git diff --quiet --no-renames 'HEAD^1' HEAD -- \
+              ':(icase)*.swift' Sources Package.resolved .swift-version .swiftpm \
+              .github/workflows/codeql.yml; then
+            echo 'unchanged=true' >> "$GITHUB_OUTPUT"
+            echo 'No Swift analysis inputs changed; skipping Swift.'
+          else
+            echo 'Swift analysis required.'
+          fi
+
+  analyze-swift:
+    name: Analyze (swift)
+    needs: swift-changes
+    # Also runs when detection was skipped (non-PR events) or failed.
+    if: ${{ !cancelled() && needs.swift-changes.outputs.unchanged != 'true' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: swift
+          build-mode: manual
+      - run: swift build
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: /language:swift
