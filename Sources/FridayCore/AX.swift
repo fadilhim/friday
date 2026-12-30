@@ -188,6 +188,7 @@ struct CollectedNodes {
 }
 
 /// Collects all descendants, bounded. Reports truncation so callers can fail closed.
+/// A secure node is kept, but its children can expose its content, so they are never visited.
 func collectNodes(_ root: AXUIElement, limit: Int = 5000) -> CollectedNodes {
   var nodes: [AXUIElement] = []
   var visited = 0
@@ -201,6 +202,7 @@ func collectNodes(_ root: AXUIElement, limit: Int = 5000) -> CollectedNodes {
     }
     visited += 1
     if role(of: node) != "AXWindow" { nodes.append(node) }
+    if isSecure(node) { return }
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(node, axChildrenAttribute, &value)
     // An unreadable subtree could hide a duplicate, so it counts as incomplete.
@@ -396,17 +398,19 @@ func selectAllText(_ element: AXUIElement) -> Bool {
 /// Posts key events straight to the target process, so focus never leaves the current app.
 /// Used only after the field has been focused through AX. `beforeEach` runs before every
 /// character and throws to stop. The private source and empty flags keep modifiers the user
-/// is holding out of the events.
-func typeIntoPid(_ pid: pid_t, _ text: String, beforeEach: () throws -> Void) rethrows {
+/// is holding out of the events. Both halves of a key press are created before either is
+/// posted, so a failure never leaves a key down.
+func typeIntoPid(_ pid: pid_t, _ text: String, beforeEach: () throws -> Void) throws {
   let source = CGEventSource(stateID: .privateState)
   for character in text {
     try beforeEach()
     let units = Array(String(character).utf16)
-    for isDown in [true, false] {
-      guard
-        let event = CGEvent(
-          keyboardEventSource: source, virtualKey: 0, keyDown: isDown)
-      else { continue }
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+    else {
+      throw CLIError("cannot create keyboard events; the text may be partly written")
+    }
+    for event in [down, up] {
       event.flags = []
       event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
       event.postToPid(pid)
