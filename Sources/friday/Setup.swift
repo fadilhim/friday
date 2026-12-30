@@ -204,10 +204,6 @@ func runSetup(_ arguments: [String]) throws {
     print(setupUsage)
     return
   }
-  guard !arguments.isEmpty else {
-    throw CLIError(setupUsage, code: 2)
-  }
-
   let cli = try parseSetupArguments(arguments)
   do {
     _ = try ExecutionPolicy(arguments: cli.policyArguments)
@@ -273,9 +269,6 @@ func runSetup(_ arguments: [String]) throws {
     try setupEmit(payload)
 
   case "skill":
-    if cli.verb == "skill", cli.target != nil {
-      throw CLIError("unexpected argument: \(cli.target ?? "")", code: 2)
-    }
     var paths = [setupHome().appendingPathComponent(".agents/skills/friday/SKILL.md")]
     if cli.claudeSkill {
       paths.append(setupHome().appendingPathComponent(".claude/skills/friday/SKILL.md"))
@@ -367,7 +360,6 @@ private func parseSetupArguments(_ arguments: [String]) throws -> SetupCLI {
     }
   }
   if verb == "remove" {
-    // target is the first positional after "remove"; no extra positionals are allowed.
     if let target = cli.target,
       !["claude", "codex", "cursor", "skill", "browser"].contains(target)
     {
@@ -404,11 +396,7 @@ private func setupStableBinaryPath() throws -> String {
     candidates.append(URL(fileURLWithPath: first))
   }
   for candidate in candidates {
-    var url = candidate
-    if !url.path.hasPrefix("/") {
-      url = URL(fileURLWithPath: manager.currentDirectoryPath).appendingPathComponent(url.path)
-    }
-    let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+    let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
     if manager.isExecutableFile(atPath: resolved.path) {
       // Homebrew's versioned Cellar path disappears on upgrade; opt/<formula> does not.
       return resolved.path.replacingOccurrences(
@@ -598,22 +586,16 @@ private func setupCursorAdd(
       throw CLIError(
         "\(url.path) already has a different friday server; pass --force to replace it")
     }
-    if dryRun {
-      return setupResult(target: "cursor", action: "would-update", path: url.path)
-    }
-    servers["friday"] = desired
-    root["mcpServers"] = servers
-    try setupWriteJSON(root, to: url)
-    return setupResult(target: "cursor", action: "updated", path: url.path)
   }
-
+  let isUpdate = servers["friday"] != nil
   if dryRun {
-    return setupResult(target: "cursor", action: "would-add", path: url.path)
+    return setupResult(
+      target: "cursor", action: isUpdate ? "would-update" : "would-add", path: url.path)
   }
   servers["friday"] = desired
   root["mcpServers"] = servers
   try setupWriteJSON(root, to: url)
-  return setupResult(target: "cursor", action: "added", path: url.path)
+  return setupResult(target: "cursor", action: isUpdate ? "updated" : "added", path: url.path)
 }
 
 private func setupCursorRemove(dryRun: Bool) throws -> [String: Any] {
@@ -853,10 +835,9 @@ private func setupCLIError(_ result: SetupProcessResult) -> String {
 // MARK: - Skill
 
 private func setupSkillInstall(path: URL, dryRun: Bool, force: Bool) throws -> [String: Any] {
-  let manager = FileManager.default
-  if manager.fileExists(atPath: path.path) {
-    var isDirectory: ObjCBool = false
-    manager.fileExists(atPath: path.path, isDirectory: &isDirectory)
+  var isDirectory: ObjCBool = false
+  let isUpdate = FileManager.default.fileExists(atPath: path.path, isDirectory: &isDirectory)
+  if isUpdate {
     if isDirectory.boolValue {
       throw CLIError("\(path.path) is a directory")
     }
@@ -872,18 +853,13 @@ private func setupSkillInstall(path: URL, dryRun: Bool, force: Bool) throws -> [
     guard force else {
       throw CLIError("\(path.path) differs from the bundled skill; pass --force to replace it")
     }
-    if dryRun {
-      return setupResult(target: "skill", action: "would-update", path: path.path)
-    }
-    try setupWriteText(fridaySkillMarkdown, to: path)
-    return setupResult(target: "skill", action: "updated", path: path.path)
   }
-
   if dryRun {
-    return setupResult(target: "skill", action: "would-add", path: path.path)
+    return setupResult(
+      target: "skill", action: isUpdate ? "would-update" : "would-add", path: path.path)
   }
   try setupWriteText(fridaySkillMarkdown, to: path)
-  return setupResult(target: "skill", action: "added", path: path.path)
+  return setupResult(target: "skill", action: isUpdate ? "updated" : "added", path: path.path)
 }
 
 private func setupSkillRemove(path: URL, dryRun: Bool, force: Bool) throws -> [String: Any] {
