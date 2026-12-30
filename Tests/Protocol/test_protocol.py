@@ -667,7 +667,8 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(path.exists())
 
 
-# Stands in for `claude` and `codex`, on the config files the real ones keep under HOME.
+# Stands in for `claude` and `codex`, on the config files the real ones keep under HOME, or under
+# CLAUDE_CONFIG_DIR and CODEX_HOME when set.
 # FRIDAY_STUB_REJECT makes `mcp add` fail when that argument is present.
 STUB_CLI = r"""
 import json, os, sys
@@ -677,7 +678,10 @@ cli, args = Path(sys.argv[0]).name, sys.argv[1:]
 with open(os.environ["FRIDAY_STUB_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps([cli] + args) + "\n")
 home = Path(os.environ["HOME"])
-config = home / (".claude.json" if cli == "claude" else ".codex/config.toml")
+if cli == "claude":
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR", home)) / ".claude.json"
+else:
+    config = Path(os.environ.get("CODEX_HOME", home / ".codex")) / "config.toml"
 text = config.read_text() if config.exists() else ""
 
 def fail(message, code=1):
@@ -776,10 +780,13 @@ class SetupTestCase(unittest.TestCase):
     def registered(self, client: str) -> dict | None:
         """The friday entry in one client's config file."""
         if client == "codex":
-            lines = (self.home / ".codex/config.toml").read_text(encoding="utf-8").splitlines()
+            directory = Path(self.env.get("CODEX_HOME", self.home / ".codex"))
+            lines = (directory / "config.toml").read_text(encoding="utf-8").splitlines()
             pairs = [line.split(" = ", 1) for line in lines if " = " in line]
             return {key: json.loads(value) for key, value in pairs} or None
-        path = self.home / (".claude.json" if client == "claude" else ".cursor/mcp.json")
+        path = self.home / ".cursor/mcp.json"
+        if client == "claude":
+            path = Path(self.env.get("CLAUDE_CONFIG_DIR", self.home)) / ".claude.json"
         return json.loads(path.read_text(encoding="utf-8"))["mcpServers"].get("friday")
 
     def assert_binary(self, command: str) -> None:
@@ -988,6 +995,23 @@ class SetupTestCase(unittest.TestCase):
                 self.assertEqual(self.registered(target)["args"], ["mcp", *flags])
                 again = self.run_setup(target, *flags, check=True)
                 self.assertEqual(self.json_lines(again)[0]["action"], "unchanged")
+
+    def test_client_config_directory_overrides_are_respected(self) -> None:
+        for target, variable in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")]:
+            with self.subTest(target=target):
+                self.run_setup(target, check=True)
+                directory = self.home / f"other {target}"
+                directory.mkdir()
+                self.env[variable] = str(directory)
+                # The default location already has an entry, so only the override reads as absent.
+                for flags, expected in [
+                    ((), "added"),
+                    ((), "unchanged"),
+                    (("--allow-screenshot", "--force"), "updated"),
+                ]:
+                    result = self.run_setup(target, *flags, check=True)
+                    self.assertEqual(self.json_lines(result)[0]["action"], expected)
+                self.assertEqual(self.registered(target)["args"], ["mcp", "--allow-screenshot"])
 
     def test_claude_setup_ignores_entries_in_other_scopes(self) -> None:
         local = {"/some/project": {"mcpServers": {"friday": {"command": "/other", "args": []}}}}
