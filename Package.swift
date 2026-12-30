@@ -5,16 +5,8 @@ let package = Package(
   name: "friday",
   platforms: [.macOS(.v13)],
   targets: [
-    .target(name: "FridayCore", path: "Sources/FridayCore"),
-    .executableTarget(
-      name: "friday",
-      dependencies: ["FridayCore"],
-      path: "Sources/friday"
-    ),
-    .testTarget(
-      name: "FridayCoreTests",
-      dependencies: ["FridayCore"],
-      path: "Tests/FridayCoreTests"
-    ),
+    .target(name: "FridayCore"),
+    .executableTarget(name: "friday", dependencies: ["FridayCore"]),
+    .testTarget(name: "FridayCoreTests", dependencies: ["FridayCore"]),
   ]
 )
