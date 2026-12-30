@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import select
@@ -119,6 +120,7 @@ class MCPClient:
         return response
 
     def close(self) -> tuple[int, bytes, bytes]:
+        """Ends the session. The returned stdout includes output that was read but not consumed."""
         assert self.process.stdin is not None
         try:
             self.process.stdin.close()
@@ -130,7 +132,8 @@ class MCPClient:
             self.process.kill()
             stdout, stderr = self.process.communicate(timeout=5)
             raise
-        return self.process.returncode, stdout or b"", stderr or b""
+        unread, self.buffer = self.buffer + (stdout or b""), b""
+        return self.process.returncode, unread, stderr or b""
 
 
 class MCPTests(unittest.TestCase):
@@ -198,6 +201,13 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(response["error"]["code"], -32002)
         ping = client.request(8, "ping")
         self.assertEqual(ping["result"], {})
+
+        # The notification alone does not stand in for an initialize request.
+        client.notify("notifications/initialized")
+        response = client.request(9, "tools/list")
+        self.assertEqual(response["error"]["code"], -32002)
+        client.initialize()
+        self.assertIn("tools", client.request(10, "tools/list")["result"])
         client.close()
 
     def test_app_tool_schemas(self) -> None:
@@ -325,6 +335,36 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(client.request("alive", "ping")["result"], {})
         client.close()
 
+    def test_numbers_are_not_booleans_and_pages_are_limited_to_20(self) -> None:
+        client = self.make_client()
+        client.initialize()
+        target = {"pid": 2147483646, "window": "x"}
+        expect = {"op": "expect", "role": "checkbox", "label": "Go"}
+        ids = itertools.count(2)
+
+        def call(name: str, **arguments: object) -> dict:
+            params = {"name": name, "arguments": {**target, **arguments}}
+            return client.request(next(ids), "tools/call", params)
+
+        for step in (
+            {**expect, "checked": 1},
+            {**expect, "enabled": 0},
+            {"op": "scroll", "pages": 20.5},
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(call("friday_act", step=step)["error"]["code"], -32602)
+                self.assertEqual(call("friday_batch", steps=[step])["error"]["code"], -32602)
+        self.assertEqual(call("friday_scroll", pages=20.5)["error"]["code"], -32602)
+
+        # Valid values get past validation, to the read-only policy.
+        for response in (
+            call("friday_act", step={**expect, "checked": True, "enabled": False}),
+            call("friday_act", step={"op": "scroll", "pages": 20}),
+            call("friday_scroll", pages=20),
+        ):
+            self.assertTrue(response["result"]["isError"])
+        client.close()
+
     def test_execution_failure_is_a_tool_error_and_server_survives(self) -> None:
         client = self.make_client()
         client.initialize()
@@ -370,17 +410,23 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(response["id"], 1)
         code = client.process.wait(timeout=5)
         self.assertEqual(code, 0)
-        rest = client.process.stdout.read() if client.process.stdout else b""
-        self.assertEqual(rest, b"")
+        self.assertEqual(client.buffer + client.process.stdout.read(), b"")
         if client.process.stderr:
             client.process.stderr.close()
 
 
 def read_frame(stream) -> dict | None:
+    """Reads one native messaging frame. None means the stream ended between frames."""
     header = stream.read(4)
-    if len(header) < 4:
+    if not header:
         return None
-    return json.loads(stream.read(struct.unpack("=I", header)[0]))
+    if len(header) < 4:
+        raise EOFError("stream ended inside a frame header")
+    size = struct.unpack("=I", header)[0]
+    payload = stream.read(size)
+    if len(payload) < size:
+        raise EOFError(f"stream ended after {len(payload)} of {size} frame bytes")
+    return json.loads(payload)
 
 
 def write_frame(stream, message: dict) -> None:
@@ -397,30 +443,65 @@ def short_home(test: unittest.TestCase) -> Path:
 
 
 class FakeHost:
-    """Stands in for the native host on its socket and records the requests."""
+    """Stands in for the native host on its socket and records the requests.
 
-    def __init__(self, home: Path, replies: dict[str, dict]):
+    Stops when the test ends, and fails the test if serving a request failed.
+    """
+
+    def __init__(self, test: unittest.TestCase, home: Path, replies: dict[str, dict]):
         (home / ".friday").mkdir(mode=0o700)
+        self.path = str(home / ".friday/browser.sock")
         self.server = socket.socket(socket.AF_UNIX)
-        self.server.bind(str(home / ".friday/browser.sock"))
+        self.server.bind(self.path)
         self.server.listen()
         self.replies = replies
         self.requests: list[dict] = []
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.error: Exception | None = None
+        self.stopping = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.close)
 
     def serve(self) -> None:
-        while True:
-            try:
+        try:
+            while True:
                 connection, _ = self.server.accept()
+                with connection:
+                    if self.stopping:
+                        return
+                    connection.settimeout(5)
+                    with connection.makefile("rwb") as stream:
+                        request = read_frame(stream)
+                        if request is None:
+                            raise EOFError("client connected without sending a request")
+                        self.requests.append(request)
+                        reply = self.replies[request["method"]]
+                        write_frame(stream, {"id": request["id"], **reply})
+        except Exception as error:
+            self.error = error
+        finally:
+            self.server.close()
+
+    def close(self) -> None:
+        self.stopping = True
+        # Closing a socket does not wake a thread blocked in accept(); a connection does.
+        with socket.socket(socket.AF_UNIX) as wake:
+            try:
+                wake.connect(self.path)
             except OSError:
-                return
-            with connection, connection.makefile("rwb") as stream:
-                request = read_frame(stream)
-                self.requests.append(request)
-                write_frame(stream, {"id": request["id"], **self.replies[request["method"]]})
+                pass  # serve() already ended.
+        self.thread.join(timeout=10)
+        if self.thread.is_alive():
+            raise AssertionError("the fake host did not stop")
+        if self.error:
+            raise AssertionError("the fake host failed") from self.error
 
 
 class BrowserTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # initialize() uses id 1.
+        self.request_ids = itertools.count(2)
+
     def client(self, home: Path, *arguments: str) -> MCPClient:
         client = MCPClient(list(arguments), {**os.environ, "HOME": str(home)})
         self.addCleanup(MCPTests._cleanup_client, client)
@@ -429,12 +510,14 @@ class BrowserTests(unittest.TestCase):
 
     def call(self, client: MCPClient, tool: str, **arguments: object) -> dict:
         return client.request(
-            2, "tools/call", {"name": f"friday_browser_{tool}", "arguments": arguments}
+            next(self.request_ids),
+            "tools/call",
+            {"name": f"friday_browser_{tool}", "arguments": arguments},
         )
 
     def test_schemas_are_strict_and_bad_arguments_are_protocol_errors(self) -> None:
         client = self.client(short_home(self), "--allow-site", SITE, "--write")
-        for tool in client.request(2, "tools/list")["result"]["tools"]:
+        for tool in client.request(next(self.request_ids), "tools/list")["result"]["tools"]:
             if tool["name"] in BROWSER_TOOLS:
                 self.assertIs(tool["inputSchema"]["additionalProperties"], False)
                 self.assertIn("untrusted", tool["description"])
@@ -452,7 +535,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_policy_denials_never_reach_the_host(self) -> None:
         home = short_home(self)
-        host = FakeHost(home, {})
+        host = FakeHost(self, home, {})
         cases = [
             ([], "tabs", {}, "--allow-site"),
             ([], "close", {"tabId": 1}, "--allow-site"),
@@ -480,6 +563,7 @@ class BrowserTests(unittest.TestCase):
     def test_requests_carry_the_allowed_sites_and_replies_are_passed_through(self) -> None:
         home = short_home(self)
         host = FakeHost(
+            self,
             home,
             {
                 "type": {"ok": True, "result": {"typed": True}},
@@ -517,7 +601,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_all_sites_and_blocks_travel_where_an_old_extension_cannot_misread_them(self) -> None:
         home = short_home(self)
-        host = FakeHost(home, {"tabs": {"ok": True, "result": {"tabs": []}}})
+        host = FakeHost(self, home, {"tabs": {"ok": True, "result": {"tabs": []}}})
         for flags, rules in [
             (["--allow-all-sites"], {"allSites": True, "sites": [], "blocked": []}),
             (
@@ -549,8 +633,14 @@ class BrowserTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             env={**os.environ, "HOME": str(home)},
         )
+        self.addCleanup(host.wait, timeout=5)
         self.addCleanup(host.stdout.close)
+        self.addCleanup(host.stdin.close)
         self.addCleanup(host.kill)
+        # Killing the host ends a read_frame() that would otherwise wait forever.
+        watchdog = threading.Timer(15, host.kill)
+        self.addCleanup(watchdog.cancel)
+        watchdog.start()
         path = home / ".friday/browser.sock"
         deadline = time.monotonic() + 5
         while not path.exists():
@@ -568,6 +658,7 @@ class BrowserTests(unittest.TestCase):
         )
         # This test plays Chrome on the host's stdio.
         forwarded = read_frame(host.stdout)
+        self.assertIsNotNone(forwarded, "the host exited without forwarding the request")
         self.assertEqual(forwarded["method"], "tabs")
         write_frame(host.stdin, {"id": forwarded["id"], "ok": True, "result": {"tabs": []}})
         result = client.read_message()["result"]
@@ -612,9 +703,10 @@ log = Path(os.environ["FRIDAY_STUB_LOG"])
 with log.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps([cli] + args) + "\\n")
 state_path = Path(os.environ["FRIDAY_STUB_STATE"])
-state = json.loads(state_path.read_text() or "{{}}")
+clients = json.loads(state_path.read_text())
+state = clients.setdefault(cli, {{}})
 def save():
-    state_path.write_text(json.dumps(state))
+    state_path.write_text(json.dumps(clients))
 if args[:2] == ["mcp", "get"]:
     name = args[-1]
     if name not in state:
@@ -637,7 +729,8 @@ if args[:2] == ["mcp", "add"]:
         sys.exit(2)
     command = rest[i + 2]
     command_args = rest[i + 3:]
-    if name in state:
+    # Codex replaces an existing entry; Claude refuses.
+    if name in state and cli == "claude":
         sys.stderr.write("already exists\\n")
         sys.exit(1)
     state[name] = {{"command": command, "args": command_args}}
@@ -683,8 +776,9 @@ sys.exit(2)
         lines = self.stub_log.read_text(encoding="utf-8").splitlines()
         return [json.loads(line) for line in lines if line.strip()]
 
-    def stub_state_data(self) -> dict:
-        return json.loads(self.stub_state.read_text(encoding="utf-8"))
+    def stub_state_data(self, client: str) -> dict:
+        """The servers registered with one stub client."""
+        return json.loads(self.stub_state.read_text(encoding="utf-8")).get(client, {})
 
     def assert_binary(self, command: str) -> None:
         # Foundation may spell /private/tmp as /tmp.
@@ -752,6 +846,45 @@ sys.exit(2)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(config_path.read_text(), "{broken")
 
+    def test_cursor_non_object_entry_is_a_conflict_not_a_crash(self) -> None:
+        config_path = self.home / ".cursor" / "mcp.json"
+        config_path.parent.mkdir(parents=True)
+        for entry in ("text", 1, True, None):
+            with self.subTest(entry=entry):
+                original = json.dumps({"mcpServers": {"friday": entry}})
+                config_path.write_text(original, encoding="utf-8")
+                conflict = self.run_setup("cursor")
+                # A negative code means a signal, such as an uncaught Objective-C exception.
+                self.assertGreater(conflict.returncode, 0, conflict.stderr)
+                self.assertIn("--force", conflict.stdout + conflict.stderr)
+                self.assertEqual(config_path.read_text(), original)
+
+                self.run_setup("cursor", "--force", check=True)
+                friday = json.loads(config_path.read_text())["mcpServers"]["friday"]
+                self.assertEqual(friday, {"command": str(self.binary), "args": ["mcp"]})
+
+    def test_remove_refuses_directories_and_keeps_their_contents(self) -> None:
+        skill = self.home / ".agents/skills/friday/SKILL.md"
+        manifest = (
+            self.home / "Library/Application Support/Google/Chrome/NativeMessagingHosts"
+            / "com.padollabs.friday.json"
+        )
+        for path, arguments in [(skill, ("skill", "--force")), (manifest, ("browser",))]:
+            with self.subTest(path=path.name):
+                path.mkdir(parents=True)
+                kept = path / "keep.txt"
+                kept.write_text("mine", encoding="utf-8")
+                self.assertGreater(self.run_setup("remove", *arguments).returncode, 0)
+                self.assertEqual(kept.read_text(encoding="utf-8"), "mine")
+
+    def test_skill_remove_keeps_other_files_in_its_folder(self) -> None:
+        self.run_setup("skill", check=True)
+        folder = self.home / ".agents/skills/friday"
+        kept = folder / "notes.md"
+        kept.write_text("mine", encoding="utf-8")
+        self.run_setup("remove", "skill", check=True)
+        self.assertEqual(list(folder.iterdir()), [kept])
+
     def test_claude_setup_uses_cli_idempotently_and_removes(self) -> None:
         dry = self.run_setup("claude", "--dry-run", check=True)
         self.assertEqual(self.json_lines(dry)[0]["action"], "would-add")
@@ -776,12 +909,12 @@ sys.exit(2)
 
         forced = self.run_setup("claude", "--allow-screenshot", *SITE_FLAGS, "--force", check=True)
         self.assertEqual(self.json_lines(forced)[0]["action"], "updated")
-        state = self.stub_state_data()
+        state = self.stub_state_data("claude")
         self.assertEqual(state["friday"]["args"], ["mcp", "--allow-screenshot", *SITE_FLAGS])
 
         removed = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
-        self.assertNotIn("friday", self.stub_state_data())
+        self.assertNotIn("friday", self.stub_state_data("claude"))
 
         absent = self.run_setup("remove", "claude", check=True)
         self.assertEqual(self.json_lines(absent)[0]["action"], "absent")
@@ -801,7 +934,11 @@ sys.exit(2)
 
         removed = self.run_setup("remove", "codex", check=True)
         self.assertEqual(self.json_lines(removed)[0]["action"], "removed")
-        self.assertNotIn("friday", self.stub_state_data())
+        self.assertNotIn("friday", self.stub_state_data("codex"))
+        probes = [call for call in self.stub_calls() if call[:3] == ["codex", "mcp", "get"]]
+        self.assertTrue(probes)
+        for probe in probes:
+            self.assertIn("--json", probe)
 
     def test_t3_emits_only_tool_payload(self) -> None:
         added = self.run_setup("t3", check=True)
@@ -902,8 +1039,8 @@ sys.exit(2)
         self.assertEqual(
             [line["action"] for line in self.json_lines(removed)], ["removed", "removed"]
         )
-        self.assertFalse(target.exists())
-        self.assertFalse(claude_target.exists())
+        self.assertFalse(target.parent.exists())
+        self.assertFalse(claude_target.parent.exists())
 
         absent = self.run_setup("remove", "skill", check=True)
         self.assertEqual(self.json_lines(absent)[0]["action"], "absent")
