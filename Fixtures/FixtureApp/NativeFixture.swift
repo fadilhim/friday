@@ -6,18 +6,6 @@ final class FlippedView: NSView {
   override var isFlipped: Bool { true }
 }
 
-struct NativeControlValues {
-  let windowNumber: Int
-  let checkboxChecked: Bool
-  let email: String
-  let secureValue: String
-  let status: String
-  let delayedReady: Bool
-  let popupValue: String
-  let comboValue: String
-  let scrollY: Double
-}
-
 /// Builds one disposable native AppKit fixture window.
 @MainActor
 final class NativeWindowController {
@@ -33,8 +21,7 @@ final class NativeWindowController {
   private let comboBox: NSComboBox
   private let scrollView: NSScrollView
   private let stack: NSStackView
-  private var delayedLabel: NSTextField?
-  private(set) var delayedReady = false
+  private var delayedReady = false
 
   init(title: String, stateKey: NativeKey, delegate: FixtureAppDelegate) {
     self.stateKey = stateKey
@@ -178,17 +165,17 @@ final class NativeWindowController {
     comboBox.action = #selector(controlChanged)
   }
 
-  func values() -> NativeControlValues {
-    NativeControlValues(
-      windowNumber: window.windowNumber,
-      checkboxChecked: checkbox.state == .on,
-      email: emailField.stringValue,
-      secureValue: secureField.stringValue,
-      status: statusLabel.stringValue,
-      delayedReady: delayedReady,
-      popupValue: popupButton.titleOfSelectedItem ?? "",
-      comboValue: comboBox.stringValue,
-      scrollY: Double(scrollView.contentView.bounds.origin.y))
+  /// Copies what the controls show now. Counters and generation belong to the app delegate.
+  func copyControls(to state: inout NativeWindowState) {
+    state.windowNumber = window.windowNumber
+    state.checkboxChecked = checkbox.state == .on
+    state.email = emailField.stringValue
+    state.secureValue = secureField.stringValue
+    state.status = statusLabel.stringValue
+    state.delayedReady = delayedReady
+    state.popupValue = popupButton.titleOfSelectedItem ?? ""
+    state.comboValue = comboBox.stringValue
+    state.scrollY = Double(scrollView.contentView.bounds.origin.y)
   }
 
   func showDelayedResult() {
@@ -197,7 +184,6 @@ final class NativeWindowController {
     let label = NSTextField(labelWithString: "Delayed ready")
     label.setAccessibilityLabel("Delayed ready")
     label.setAccessibilityTitle("Delayed ready")
-    delayedLabel = label
     stack.insertArrangedSubview(label, at: stack.arrangedSubviews.count - 1)
     statusLabel.stringValue = "ready"
     window.layoutIfNeeded()
