@@ -14,6 +14,11 @@ private let browserTimeout: TimeInterval = 30
 
 // MARK: - Framing
 
+/// Describes the current `errno`. Call it right after the failed system call.
+private func socketError(_ action: String) -> CLIError {
+  CLIError("\(action): \(String(cString: strerror(errno)))")
+}
+
 /// Reads one message framed as Chrome native messaging does: a native-endian 32-bit length, then
 /// that many bytes. Returns nil at a clean end of stream. The host socket uses the same framing.
 package func readFrame(_ descriptor: Int32, limit: Int, deadline: Date? = nil) throws -> Data? {
@@ -26,12 +31,14 @@ package func readFrame(_ descriptor: Int32, limit: Int, deadline: Date? = nil) t
         let milliseconds = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
         let ready = poll(&poller, 1, milliseconds)
         if ready < 0, errno == EINTR { continue }
+        guard ready >= 0 else { throw socketError("cannot wait for a message") }
         guard ready > 0 else { throw CLIError("timed out waiting for a message") }
       }
       let received = data.withUnsafeMutableBytes {
         Darwin.read(descriptor, $0.baseAddress! + offset, count - offset)
       }
       if received < 0, errno == EINTR { continue }
+      guard received >= 0 else { throw socketError("cannot read a message") }
       if received == 0, offset == 0 { return nil }
       guard received > 0 else { throw CLIError("the connection closed mid-message") }
       offset += received
@@ -55,7 +62,7 @@ package func writeFrame(_ descriptor: Int32, _ payload: Data, limit: Int) throws
     while offset < raw.count {
       let written = Darwin.write(descriptor, raw.baseAddress! + offset, raw.count - offset)
       if written < 0, errno == EINTR { continue }
-      guard written > 0 else { throw CLIError("the connection closed while sending") }
+      guard written > 0 else { throw socketError("cannot send a message") }
       offset += written
     }
   }
@@ -83,7 +90,7 @@ package func unixSocket(
   }
   withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
   let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-  guard descriptor >= 0 else { throw CLIError("cannot create a socket") }
+  guard descriptor >= 0 else { throw socketError("cannot create a socket") }
   var on: Int32 = 1
   setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
   _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
