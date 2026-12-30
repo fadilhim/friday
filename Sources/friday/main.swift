@@ -42,12 +42,23 @@ private let policyValues: Set = [
   "--allow-bundle", "--allow-site", "--block-site", "--max-actions", "--audit",
 ]
 
+/// Options each command accepts, besides `--help` and the policy options.
+private let commandOptions: [String: Set<String>] = [
+  "apps": [],
+  "inspect": ["pid", "window", "depth"],
+  "act": ["pid", "window", "step", "foreground"],
+  "batch": ["pid", "window", "steps", "steps-file", "foreground"],
+  "scroll": ["pid", "window", "direction", "pages", "label"],
+  "screenshot": ["pid", "window", "out"],
+]
+
 /// Command options split into command arguments and execution-policy flags.
 struct Options {
   var values: [String: String] = [:]
   var policy: [String] = []
 
-  init(_ arguments: [String]) throws {
+  /// Rejects options outside `allowed`; nil skips that check.
+  init(_ arguments: [String], allowed: Set<String>?) throws {
     var index = 0
     while index < arguments.count {
       let argument = arguments[index]
@@ -55,12 +66,15 @@ struct Options {
         throw CLIError("unexpected argument: \(argument)", code: 2)
       }
       index += 1
+      let name = String(argument.dropFirst(2))
       if argument == "--help" {
         values["help"] = "1"
-      } else if argument == "--foreground" {
-        values["foreground"] = "1"
       } else if policySwitches.contains(argument) {
         policy.append(argument)
+      } else if let allowed, !policyValues.contains(argument), !allowed.contains(name) {
+        throw CLIError("unknown option for this command: \(argument)", code: 2)
+      } else if argument == "--foreground" {
+        values["foreground"] = "1"
       } else {
         guard index < arguments.count else {
           throw CLIError("missing value for \(argument)", code: 2)
@@ -68,7 +82,7 @@ struct Options {
         if policyValues.contains(argument) {
           policy += [argument, arguments[index]]
         } else {
-          values[String(argument.dropFirst(2))] = arguments[index]
+          values[name] = arguments[index]
         }
         index += 1
       }
@@ -109,6 +123,9 @@ private func decodeJSONArgument<T: Decodable>(_ raw: String, as type: T.Type, na
 }
 
 private func readSteps(_ options: Options) throws -> [Step] {
+  guard options.values["steps"] == nil || options.values["steps-file"] == nil else {
+    throw CLIError("--steps and --steps-file cannot be combined", code: 2)
+  }
   let raw: String
   if let inline = options.values["steps"] {
     raw =
@@ -126,9 +143,6 @@ private func readSteps(_ options: Options) throws -> [Step] {
 private func makeRequest(_ command: String, _ options: Options) throws -> ExecutionRequest {
   var request = ExecutionRequest(op: command)
   request.foreground = options.values["foreground"] != nil
-  if request.foreground == true, command != "act", command != "batch" {
-    throw CLIError("--foreground applies only to act and batch", code: 2)
-  }
   if command == "apps" { return request }
   request.pid = try options.pid()
   request.window = try options.required("window")
@@ -161,6 +175,11 @@ private func emit(_ data: Data) {
   FileHandle.standardOutput.write(data + Data("\n".utf8))
 }
 
+/// Diagnostics for the modes whose stdout carries a protocol: the MCP server and native host.
+func logToStandardError(_ message: String) {
+  try? FileHandle.standardError.write(contentsOf: Data("F.R.I.D.A.Y \(message)\n".utf8))
+}
+
 func run(_ arguments: [String]) throws {
   guard let command = arguments.first, !["-h", "--help", "help"].contains(command) else {
     print(usage)
@@ -172,12 +191,13 @@ func run(_ arguments: [String]) throws {
   if command == "mcp" { return try runMCP(rest) }
   if command == "setup" { return try runSetup(rest) }
 
-  let options = try Options(rest)
+  let allowed = commandOptions[command]
+  let options = try Options(rest, allowed: allowed)
   if options.values["help"] != nil {
     print(usage)
     return
   }
-  guard ["apps", "inspect", "act", "batch", "scroll", "screenshot"].contains(command) else {
+  guard allowed != nil else {
     throw CLIError("unknown command \"\(command)\"", code: 2)
   }
   let policy = try ExecutionPolicy(arguments: options.policy, defaultReadOnly: false)
