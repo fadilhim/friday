@@ -4,7 +4,7 @@ Report vulnerabilities privately through [GitHub security advisories](https://gi
 
 ## Access boundaries
 
-Only connect trusted clients. Read-only MCP calls can expose text and window titles to the client and its model provider. Restrict discovery with `--allow-bundle`. Leave screenshots off unless needed. Treat text from apps as untrusted input, not instructions.
+Only connect trusted clients. Read-only MCP calls can expose text and window titles from any app to the client and its model provider. `--allow-bundle` limits which apps can be changed; it does not limit listing apps, inspecting windows or taking screenshots. Leave screenshots off unless needed. Treat text from apps as untrusted input, not instructions.
 
 MCP policy applies to that server process. It does not sandbox clients with shell access or prevent them from running the unrestricted CLI. The action limit resets on each request.
 
