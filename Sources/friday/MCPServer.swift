@@ -5,9 +5,8 @@ import FridayCore
 /// Runs the Foundation-only MCP stdio server.
 ///
 /// `arguments` are the policy arguments that follow the `mcp` verb
-/// (`--allow-bundle`, `--allow-site`, `--allow-all-sites`, `--block-site`, `--write`,
-/// `--read-only`, `--allow-screenshot`, `--dry-run`, `--max-actions`, `--audit`). The default is
-/// read-only.
+/// (`--allow-bundle`, `--write`, `--read-only`, `--allow-screenshot`, `--dry-run`,
+/// `--max-actions`, `--audit`). The default is read-only.
 /// Once serving, stdout carries JSON-RPC messages only; diagnostics go to stderr.
 func runMCP(_ arguments: [String]) throws {
   var policyArguments = arguments
@@ -30,7 +29,7 @@ private struct MCPRequestError: Error {
   let message: String
 }
 
-struct MCPArgumentError: Error {
+private struct MCPArgumentError: Error {
   let message: String
 }
 
@@ -281,10 +280,7 @@ private struct MCPServer {
       return executeScreenshot(pid: target.pid, window: target.window)
 
     default:
-      guard let op = mcpBrowserOp(name) else {
-        throw MCPRequestError(code: -32602, message: "Unknown tool: \(name)")
-      }
-      return runBrowserTool(try mcpBrowserRequest(op, arguments))
+      throw MCPRequestError(code: -32602, message: "Unknown tool: \(name)")
     }
   }
 
@@ -417,19 +413,6 @@ private struct MCPServer {
     return result
   }
 
-  private func runBrowserTool(_ request: BrowserRequest) -> [String: Any] {
-    do {
-      let output = try executeBrowser(request, policy: policy)
-      guard request.op == .screenshot, !policy.dryRun else { return formatEngineOutput(output) }
-      guard let result = try JSONSerialization.jsonObject(with: output) as? [String: Any],
-        let image = result["data"] as? String
-      else { return errorToolResult("screenshot did not produce an image") }
-      return ["content": [["type": "image", "data": image, "mimeType": "image/png"]]]
-    } catch {
-      return errorToolResult(String(describing: error))
-    }
-  }
-
   private func errorToolResult(_ message: String) -> [String: Any] {
     let text = message.isEmpty ? "Tool execution failed" : message
     return [
@@ -505,7 +488,7 @@ private struct MCPServer {
   }
 }
 
-func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: String)
+private func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: String)
   throws
 {
   for key in arguments.keys where !allowed.contains(key) {
@@ -513,19 +496,19 @@ func rejectUnknownKeys(_ arguments: [String: Any], allowed: Set<String>, tool: S
   }
 }
 
-func integerValue(_ value: Any) -> Int? {
+private func integerValue(_ value: Any) -> Int? {
   numberValue(value).flatMap { Int(exactly: $0) }
 }
 
 /// Accepts JSON true and false only. `as? Bool` would also accept the numbers 0 and 1.
-func booleanValue(_ value: Any) -> Bool? {
+private func booleanValue(_ value: Any) -> Bool? {
   guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
     return nil
   }
   return number.boolValue
 }
 
-func numberValue(_ value: Any) -> Double? {
+private func numberValue(_ value: Any) -> Double? {
   guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
     return nil
   }
@@ -702,5 +685,5 @@ private func mcpToolDefinitions() -> [[String: Any]] {
         "Capture only the named window and return it as a base64 PNG image. No caller-supplied output path.",
       "inputSchema": targetSchema(),
     ],
-  ] + mcpBrowserToolDefinitions()
+  ]
 }
