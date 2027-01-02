@@ -29,14 +29,9 @@ codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" dist/frid
 codesign --verify --strict dist/friday
 
 ZIP="dist/friday-$VERSION-macos-universal.zip"
-rm -rf dist/package
-mkdir dist/package
-cp dist/friday dist/package/
-# Only ship extension files from the checked commit, never ignored local files.
-git archive HEAD extension | tar -xf - -C dist/package
 # Until Apple accepts it, any exit removes the zip so it cannot be uploaded by mistake.
 trap 'rm -f "$ZIP"' EXIT
-ditto -c -k dist/package "$ZIP"
+ditto -c -k dist/friday "$ZIP"
 # A bare executable cannot be stapled; Gatekeeper checks the ticket online.
 RESULT="$(xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait)" || {
   echo "$RESULT"

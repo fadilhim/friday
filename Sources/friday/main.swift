@@ -12,7 +12,7 @@ let usage = """
     friday scroll  --pid <pid> --window <exact title> --direction up|down [--pages 1] [--label <area>]
     friday screenshot --pid <pid> --window <exact title> --out <path.png>
     friday mcp     [policy options]      MCP server on stdio, read-only by default
-    friday setup   <claude|codex|cursor|t3|skill|browser|remove|doctor>
+    friday setup   <claude|codex|cursor|t3|skill|remove|doctor>
 
   Steps:
     {"op":"press","role":"button","label":"Continue"}
@@ -27,8 +27,8 @@ let usage = """
   user agreed.
 
   Policy options (CLI commands are unrestricted unless one is passed):
-    --read-only, --write, --allow-bundle <id>, --allow-site <origin>, --allow-all-sites,
-    --block-site <domain>, --allow-screenshot, --dry-run, --max-actions <n>, --audit <path>
+    --read-only, --write, --allow-bundle <id>, --allow-screenshot, --dry-run,
+    --max-actions <n>, --audit <path>
 
   Targeting is always pid + exact window title. Every action re-resolves exactly one
   role+label inside that window; missing, changed or duplicate targets fail closed.
@@ -36,10 +36,10 @@ let usage = """
   """
 
 private let policySwitches: Set = [
-  "--write", "--read-only", "--allow-all-sites", "--allow-screenshot", "--dry-run",
+  "--write", "--read-only", "--allow-screenshot", "--dry-run",
 ]
 private let policyValues: Set = [
-  "--allow-bundle", "--allow-site", "--block-site", "--max-actions", "--audit",
+  "--allow-bundle", "--max-actions", "--audit",
 ]
 
 /// Options each command accepts, besides `--help` and the policy options.
@@ -175,7 +175,7 @@ private func emit(_ data: Data) {
   FileHandle.standardOutput.write(data + Data("\n".utf8))
 }
 
-/// Diagnostics for the modes whose stdout carries a protocol: the MCP server and native host.
+/// Diagnostics for the MCP server, whose stdout carries the protocol.
 func logToStandardError(_ message: String) {
   try? FileHandle.standardError.write(contentsOf: Data("F.R.I.D.A.Y \(message)\n".utf8))
 }
@@ -186,8 +186,6 @@ func run(_ arguments: [String]) throws {
     return
   }
   let rest = Array(arguments.dropFirst())
-  // Chrome launches this binary as the extension's native messaging host.
-  if command == browserExtensionOrigin { runNativeHost() }
   if command == "mcp" { return try runMCP(rest) }
   if command == "setup" { return try runSetup(rest) }
 
